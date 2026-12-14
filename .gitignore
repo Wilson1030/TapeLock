@@ -1,0 +1,29 @@
+# --- PED v3.0 managed block ---
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+tmp/
+.pytest_cache/
+*screenshot*.png
+*.tmp
+.project/03_EVIDENCE/active/
+.project/03_EVIDENCE/archive/
+# --- end PED v3.0 managed block ---
+
+# TapeLock data & build artifacts
+.project/03_EVIDENCE/
+data/
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.egg-info/
+build/
+dist/
+dashboard.html

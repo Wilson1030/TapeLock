@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tapelock"
+version = "0.1.0"
+description = "TapeLock v1: China A-share Main Board market-physics engine and 1990-2026 PIT lake"
+requires-python = ">=3.10"
+dependencies = [
+    "duckdb",
+    "pyarrow",
+    "pandas",
+    "baostock",
+    "requests",
+    "mcp",
+    "akshare",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+tapelock = "tapelock.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tapelock*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
