@@ -139,7 +139,7 @@ def _assert_funnel_db_records(shadow_db: Path, ledger_db: Path, lb_start: str, p
 
 def test_run_auto_funnel_end_to_end_and_idempotent(tmp_path: Path) -> None:
     lake_dir, shadow_db, ledger_db = tmp_path / "lake", tmp_path / "shadow.db", tmp_path / "trial_ledger.db"
-    dates = _build_synthetic_lake(lake_dir, n_days=120)
+    dates = _build_synthetic_lake(lake_dir, n_days=420)
     specs = [
         _make_spec("funnel_mom_5d", "def score(panel):\n    return cs_rank(nan_to_num(panel['ret_5d']))\n"),
         _make_spec("funnel_bad_ast", "import os\ndef score(panel):\n    return panel['ret_5d']\n", valid_ast=False),
@@ -161,7 +161,7 @@ def test_run_auto_funnel_end_to_end_and_idempotent(tmp_path: Path) -> None:
 
 def test_run_auto_funnel_weekly_cap_queueing(tmp_path: Path) -> None:
     lake_dir = tmp_path / "lake"
-    dates = _build_synthetic_lake(lake_dir, n_days=120)
+    dates = _build_synthetic_lake(lake_dir, n_days=420)
     shadow_db = tmp_path / "shadow.db"
     ledger_db = tmp_path / "trial_ledger.db"
 
@@ -381,7 +381,7 @@ def _assert_v1_pinned_if_promoted(reg: StrategyRegistry, promoted: Sequence[str]
 
 def test_mutable_strategy_code_requires_re_eval_and_binding_serves_pinned_code(tmp_path: Path) -> None:
     lake_dir, shadow_db, ledger_db = tmp_path / "lake", tmp_path / "shadow.db", tmp_path / "ledger.db"
-    dates = _build_synthetic_lake(lake_dir, n_days=120)
+    dates = _build_synthetic_lake(lake_dir, n_days=420)
     v1_code = "def score(panel):\n    return cs_rank(nan_to_num(panel['ret_5d']))\n"
     v2_code = "def score(panel):\n    return cs_rank(nan_to_num(panel['ret_20d']))\n"
     spec_v1, spec_v2 = _make_spec("mut_strat", v1_code), _make_spec("mut_strat", v2_code)
@@ -400,16 +400,19 @@ def test_mutable_strategy_code_requires_re_eval_and_binding_serves_pinned_code(t
     )
     assert res2["evaluated_l2"] == ["mut_strat"]
     assert res2["judged_l3"] == []
-    assert "COHORT_LOCKBOX_ERROR" in ";".join(res2["errors"])
+    # The sealed lockbox window and burned (family, track) can never be reopened via hash change.
+    assert res2["l3_status"] in ("LOCKBOX_WINDOW_OVERLAP", "SKIPPED")
+    assert res2["errors"] == []
     _assert_no_l3_eval_for_code(reg, "mut_strat", v2_code)
 
-    dates_ext = _build_synthetic_lake(lake_dir, n_days=185)
+    dates_ext = _build_synthetic_lake(lake_dir, n_days=485)
     res3 = run_auto_funnel(
         lake_dir, shadow_db, dates_ext[-1], trial_ledger_db=ledger_db, auto_judge=True,
         max_symbols=4, dsr_threshold=0.0, pbo_threshold=1.0, strategies_loader=lambda: [spec_v2],
     )
     assert res3["errors"] == []
-    assert res3["judged_l3"] == ["mut_strat"]
+    assert res3["judged_l3"] == []
+    _assert_no_l3_eval_for_code(reg, "mut_strat", v2_code)
 
 
 def _drop_registry_tables(shadow_db: Path) -> None:
@@ -457,7 +460,8 @@ def _build_promotable_lake(lake_dir: Path, n_days: int = 180) -> List[str]:
 
 def _seed_stage2_parity_rows(sh: ShadowLedger, arm_id: str) -> None:
     with closing(sh._connect(immediate=True)) as conn, conn:
-        for i in range(10):
+        # Wave 5 lock: 15 independent paired sessions are mandatory before promotion.
+        for i in range(16):
             dt = f"2024-07-{i + 1:02d}"
             conn.execute("INSERT INTO shadow_session_provenance VALUES (?, ?, 'VALID', 1, 1.0, 4, '{}')", (dt, f"{dt}T14:40:00+08:00"))
             jitter = 0.0007 if i % 2 == 0 else -0.0003
@@ -523,7 +527,7 @@ def test_judge_promoted_challenger_passes_1440_cohort_receipt_gate(tmp_path: Pat
     spec = _make_spec("promo_1440", code)
     StrategyRegistry(shadow_db).register_candidate(spec, source="custom")
 
-    j_res = run_judge(spec, lake_dir, shadow_db, dates[-120], dates[-1], track="A", register_challenger=True, max_symbols=4, ledger_db=ledger_db)
+    j_res = run_judge(spec, lake_dir, shadow_db, dates[-60], dates[-1], track="A", register_challenger=True, max_symbols=4, ledger_db=ledger_db)
     cand_id = compute_candidate_id("promo_1440", "combined", code, {"lookback": 5})
     assert j_res["passed"] is True
     assert j_res["challenger_registered"] is True
@@ -568,7 +572,7 @@ def test_standalone_mcp_check_promotion_gate_for_judge_promoted_challenger(tmp_p
     spec = _make_spec("mcp_promo", code)
     StrategyRegistry(shadow_db).register_candidate(spec, source="custom")
 
-    j_res = run_judge(spec, lake_dir, shadow_db, dates[-120], dates[-1], track="A", register_challenger=True, max_symbols=4, ledger_db=ledger_db)
+    j_res = run_judge(spec, lake_dir, shadow_db, dates[-60], dates[-1], track="A", register_challenger=True, max_symbols=4, ledger_db=ledger_db)
     cand_id = compute_candidate_id("mcp_promo", "combined", code, {"lookback": 5})
     assert j_res["passed"] is True
 
@@ -645,16 +649,21 @@ def _assert_zero_l3_and_receipts(shadow_db: Path, ledger_db: Path, sid: str) -> 
         assert conn.execute("SELECT COUNT(*) FROM cohort_receipts").fetchone()[0] == 0
 
 
+def _assert_cohort_receipt_count(ledger_db: Path, expected: int) -> None:
+    with closing(TrialLedger(ledger_db)._connect()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM cohort_receipts").fetchone()[0] == expected
+
+
 def test_transient_exception_after_cohort_claim_does_not_cache_rejection_and_retries_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import tapelock.research as research_mod
 
     lake_dir, shadow_db, ledger_db = tmp_path / "lake", tmp_path / "shadow.db", tmp_path / "ledger.db"
-    dates = _build_synthetic_lake(lake_dir, n_days=120)
+    dates = _build_synthetic_lake(lake_dir, n_days=420)
     spec = _make_spec("transient_strat", "def score(panel):\n    return cs_rank(nan_to_num(panel['ret_5d']))\n")
 
-    orig_eval, orig_funnel = research_mod.evaluate_candidate, run_auto_funnel
+    orig_eval, orig_funnel = research_mod.evaluate_l3_deterioration, run_auto_funnel
     calls = {"n": 0}
 
     def _flaky_eval(*args: Any, **kwargs: Any) -> Any:
@@ -663,11 +672,11 @@ def test_transient_exception_after_cohort_claim_does_not_cache_rejection_and_ret
             raise RuntimeError("transient_after_claim")
         return orig_eval(*args, **kwargs)
 
-    monkeypatch.setattr(research_mod, "evaluate_candidate", _flaky_eval)
+    monkeypatch.setattr(research_mod, "evaluate_l3_deterioration", _flaky_eval)
     res1 = orig_funnel(lake_dir, shadow_db, dates[-1], trial_ledger_db=ledger_db, auto_judge=True, max_symbols=4, dsr_threshold=0.0, pbo_threshold=1.0, strategies_loader=lambda: [spec])
     assert res1["judged_l3"] == []
     assert "transient_after_claim" in ";".join(res1["errors"])
-
+    _assert_zero_l3_and_receipts(shadow_db, ledger_db, "transient_strat")
     monkeypatch.setattr(
         research_mod, "run_auto_funnel",
         lambda lk, sh, dt, **_kw: orig_funnel(lk, sh, dt, trial_ledger_db=ledger_db, auto_judge=True, max_symbols=4, dsr_threshold=0.0, pbo_threshold=1.0, strategies_loader=lambda: [spec]),
@@ -678,14 +687,48 @@ def test_transient_exception_after_cohort_claim_does_not_cache_rejection_and_ret
         now_fn=lambda: datetime(2024, 6, 20, 19, 0, tzinfo=BJT), trading_day_checker=lambda _dt: True, lake_confirmed_checker=lambda _dt: True,
     )
     eod_retry = DailyScheduler(cfg).run_eod_promotion_check(dates[-1], candidates=[])
-    assert eod_retry["done"] is False
-    assert eod_retry["reason"] == "AUTO_FUNNEL_FAILED"
-    assert "COHORT_LOCKBOX_ERROR" in ";".join(eod_retry["auto_funnel"]["errors"])
-    _assert_zero_l3_and_receipts(shadow_db, ledger_db, "transient_strat")
-
-    dates_ext = _build_synthetic_lake(lake_dir, n_days=185)
+    assert eod_retry["done"] is True
+    assert eod_retry["auto_funnel"]["errors"] == []
+    assert eod_retry["auto_funnel"]["judged_l3"] == ["transient_strat"]
+    _assert_cohort_receipt_count(ledger_db, 1)
+    dates_ext = _build_synthetic_lake(lake_dir, n_days=485)
     res3 = orig_funnel(lake_dir, shadow_db, dates_ext[-1], trial_ledger_db=ledger_db, auto_judge=True, max_symbols=4, dsr_threshold=0.0, pbo_threshold=1.0, strategies_loader=lambda: [spec])
     assert res3["errors"] == []
-    assert res3["judged_l3"] == ["transient_strat"]
+    assert res3["judged_l3"] == []
+    _assert_cohort_receipt_count(ledger_db, 1)
+
+
+def _assert_post_claim_counts(ledger_db: Path, expected_claims: int) -> None:
     with closing(TrialLedger(ledger_db)._connect()) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM cohort_receipts").fetchone()[0] == 1
+        counts = tuple(
+            conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+            for tbl in ("cohort_claims", "cohort_consumptions", "cohort_receipts", "l3_receipt_bindings")
+        )
+    assert counts == (expected_claims, 0, 0, 0)
+
+
+def test_post_claim_crash_inside_consume_cohort_fails_closed_without_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lake_dir, shadow_db, ledger_db = tmp_path / "lake", tmp_path / "shadow.db", tmp_path / "ledger.db"
+    dates = _build_synthetic_lake(lake_dir, n_days=420)
+    spec = _make_spec("post_claim_strat", "def score(panel):\n    return cs_rank(nan_to_num(panel['ret_5d']))\n")
+    orig_consume = TrialLedger.consume_cohort
+
+    def _crash_after_claim(self: TrialLedger, cohort_id: str, eval_batch_fn: Any) -> Any:
+        return orig_consume(self, cohort_id, lambda _s: (_ for _ in ()).throw(RuntimeError("crash_after_durable_claim")))
+
+    monkeypatch.setattr(TrialLedger, "consume_cohort", _crash_after_claim)
+    res1 = run_auto_funnel(
+        lake_dir, shadow_db, dates[-1], trial_ledger_db=ledger_db, auto_judge=True,
+        max_symbols=4, dsr_threshold=0.0, pbo_threshold=1.0, strategies_loader=lambda: [spec],
+    )
+    assert res1["judged_l3"] == [] and "crash_after_durable_claim" in ";".join(res1["errors"])
+    _assert_post_claim_counts(ledger_db, 1)
+    monkeypatch.setattr(TrialLedger, "consume_cohort", orig_consume)
+    res2 = run_auto_funnel(
+        lake_dir, shadow_db, dates[-1], trial_ledger_db=ledger_db, auto_judge=True,
+        max_symbols=4, dsr_threshold=0.0, pbo_threshold=1.0, strategies_loader=lambda: [spec],
+    )
+    assert res2["judged_l3"] == [] and res2["l3_status"] in ("LOCKBOX_WINDOW_OVERLAP", "SKIPPED")
+    _assert_post_claim_counts(ledger_db, 1)

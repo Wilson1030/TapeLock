@@ -487,8 +487,8 @@ def test_shadow_gate_hard_floor_60_blocks_45_sessions(tmp_path: Path):
     ledger = ShadowLedger(tmp_path / "floor_v2.db")
     _seed_60d_shadow_returns(ledger, 6, chall_daily=0.004, null_daily=0.0001)
     res = ledger.evaluate_shadow_gate("cand_alpha", track="A")
-    assert (res.gate_passed, res.verdict.promoted, res.min_sessions) == (False, False, 10)
-    assert any("INSUFFICIENT_SHADOW_SESSIONS:6<10" in r for r in res.reject_reasons)
+    assert (res.gate_passed, res.verdict.promoted, res.min_sessions) == (False, False, 15)
+    assert any("INSUFFICIENT_SHADOW_SESSIONS:6<15" in r for r in res.reject_reasons)
 
 
 def test_track_b_checks_use_selected_candidate_not_skipped(verified_card):  # CHANGED
@@ -507,13 +507,15 @@ def test_track_b_card_hurdle_uses_allocator_limit_up_notional(include_transfer_f
     pf_a, pf_b, quotes = _sample_action_card_inputs()
     card = verified_card(
         "2026-07-06", quotes, pf_a, pf_b,
-        {"target_weights": {"sz.000002": 0.90}, "lcb_gross_h": 0.0255, "c_uncert": 0.02},
+        {"target_weights": {"sz.000002": 0.90}, "lcb_gross_h": 0.026, "c_uncert": 0.02},
         include_transfer_fee=include_transfer_fee,
     )
     assert [b["shares"] for b in card.buy_steps if b["track"] == "B"] == [200]
     assert card.track_b_check["fee_hurdle_ok"] is True
-    round_trip_fees = 11.31 + (0.06 if include_transfer_fee else 0)
-    assert card.track_b_check["required_hurdle"] == pytest.approx(0.021 + round_trip_fees / 2618)
+    # Wave 4: fee ratios are computed from the expected fill notional (prev_close 11.90 x 200 =
+    # 2380), not the limit-up sizing notional (13.09 x 200 = 2618).
+    round_trip_fees = 11.19 + (0.0476 if include_transfer_fee else 0)
+    assert card.track_b_check["required_hurdle"] == pytest.approx(0.021 + round_trip_fees / 2380, abs=1e-5)
 
 
 def test_1440_action_card_150_share_odd_lot_liquidation(verified_card):  # CHANGED
@@ -556,8 +558,8 @@ def test_shadow_retry_already_settled_ignores_missing_price_quotes(tmp_path: Pat
 
 def test_track_b_rejected_entry_surfaces_exact_computed_hurdle(verified_card):  # CHANGED
     pf_a, pf_b, quotes = _sample_action_card_inputs()
-    # sz.000002 price=12.00, lim_up=13.09, qty=200 -> notional=2618, round-trip fee=11.31 (~0.4320%)
-    # With c_uncert=0.02 + vol_drag=0.001 + 0.004320 = 0.025320 (2.532%), LCB=0.0240 (2.40%) is rejected.
+    # Wave 4: sz.000002 prev_close=11.90, qty=200 -> fill notional=2380, round-trip fee=11.19 (~0.4702%)
+    # With c_uncert=0.02 + vol_drag=0.001 + 0.004702 = 0.025702 (2.570%), LCB=0.0240 (2.40%) is rejected.
     card = verified_card(
         "2026-07-06",
         quotes,
@@ -567,8 +569,8 @@ def test_track_b_rejected_entry_surfaces_exact_computed_hurdle(verified_card):  
     )
     assert card.track_b_check["idle"] is True
     assert card.track_b_check["fee_hurdle_ok"] is False
-    assert card.track_b_check["required_hurdle"] == pytest.approx(0.02532, abs=1e-4)
-    assert "2.532%" in card.to_markdown()
+    assert card.track_b_check["required_hurdle"] == pytest.approx(0.025702, abs=1e-4)
+    assert "2.57%" in card.to_markdown()
 
 
 def test_1440_action_card_rejects_stale_dated_quotes(verified_card):  # CHANGED
@@ -599,5 +601,5 @@ def test_1440_action_card_track_b_skips_limit_up_over_cap_candidate(verified_car
     assert [b for b in card.buy_steps if b["track"] == "B"] == []
     assert card.track_b_check["top_candidate_symbol"] == "sz.000001"
     assert card.track_b_check["price_cap_ok"] is True
-    assert card.track_b_check["required_hurdle"] == pytest.approx(0.02904545, abs=1e-5)
-    assert card.track_b_check["reason"] == "ENTRY_HURDLE_NOT_MET:0.0100<=0.0290"
+    assert card.track_b_check["required_hurdle"] == pytest.approx(0.0295, abs=1e-5)
+    assert card.track_b_check["reason"] == "ENTRY_HURDLE_NOT_MET:0.0100<=0.0295"

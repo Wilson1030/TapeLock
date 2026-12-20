@@ -31,10 +31,13 @@ import pyarrow.parquet as pq
 import requests
 
 from tapelock.corp_actions import CorporateAction, calc_ex_rights_ref_price
-from tapelock.rules import (
+from tapelock.rules import (  # noqa: E402
+    is_cn_trading_day,
+    next_cn_trading_day,
     ST_EFFECTIVE_DATE,
     get_regime_schedule,
     is_main_board_stock,
+    normalize_date_str,
     parse_main_board_code,
 )
 
@@ -128,6 +131,10 @@ def _now_iso_bjt() -> str:
     return datetime.now(BJT).isoformat(timespec="seconds")
 
 
+# Forward projection appended to dim_calendar beyond the published range (B-P1-6).
+CALENDAR_FORWARD_EXTENSION_DAYS = 30
+
+
 def _today_bjt() -> str:
     return datetime.now(BJT).strftime("%Y-%m-%d")
 
@@ -175,6 +182,64 @@ def _atomic_write_parquet(
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+CNINFO_PUBLISH_STRING_COLUMNS: Tuple[str, ...] = (
+    "announcement_id", "code", "ann_date", "ann_ts", "ts_precision",
+    "effective_trade_date", "first_seen_ts", "title", "adjunct_url",
+)
+
+_CNINFO_COLUMN = {"sh": "sse", "sz": "szse"}
+CNINFO_MARKET_PAGE_SLEEP = 0.15
+CNINFO_EVENT_COLUMNS: Tuple[str, ...] = (
+    "announcement_id", "code", "ann_date", "ann_ts", "ts_precision",
+    "effective_trade_date", "first_seen_ts", "title", "adjunct_url", "year",
+)
+
+
+def _cninfo_publish_frame(part: pd.DataFrame) -> Tuple[pd.DataFrame, pa.Schema]:
+    """Coerce CNINFO text columns (notably ``first_seen_ts``) to Arrow ``string``.
+
+    Mixed ``None``/``datetime``/``str`` values across yearly partitions produce
+    inconsistent physical types and blow up DuckDB with ``ConversionException``.
+    """
+    forced = part.copy()
+    for col in CNINFO_PUBLISH_STRING_COLUMNS:
+        if col in forced.columns:
+            forced[col] = [None if v is None or (isinstance(v, float) and pd.isna(v)) or v is pd.NA or v is pd.NaT
+                           else str(v) for v in forced[col]]
+    table = pa.Table.from_pandas(forced, preserve_index=False)
+    fields = [
+        pa.field(f.name, pa.string()) if f.name in CNINFO_PUBLISH_STRING_COLUMNS else f
+        for f in table.schema
+    ]
+    return forced, pa.schema(fields)
+
+
+# Retries/backoff used when DuckDB reports a transient Windows file-lock collision.
+DUCKDB_LOCK_RETRIES = 5
+
+
+@contextmanager
+def _open_duckdb(path: Path, *, read_only: bool = False):
+    """Open a DuckDB connection, retrying transient Windows RW/RO lock collisions."""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(DUCKDB_LOCK_RETRIES):
+        try:
+            con = duckdb.connect(str(path), read_only=read_only)
+        except Exception as exc:  # duckdb.IOException / duckdb.Error on lock contention
+            msg = str(exc).lower()
+            if not any(tok in msg for tok in ("lock", "conflicting", "already open", "in use")):
+                raise
+            last_exc = exc
+            time.sleep(0.2 * (attempt + 1))
+            continue
+        try:
+            yield con
+        finally:
+            con.close()
+        return
+    raise RuntimeError(f"DuckDB lock unavailable for {path}: {last_exc}") from last_exc
 
 
 class CheckpointStore:
@@ -494,28 +559,81 @@ def fetch_dim_instrument(codes_filter: Optional[Sequence[str]] = None) -> pd.Dat
 _ORIGINAL_FETCH_DIM_INSTRUMENT = fetch_dim_instrument
 
 
-def fetch_dim_calendar(start_date: str = LAKE_START_DATE, end_date: Optional[str] = None) -> pd.DataFrame:
-    """Fetch SSE/SZSE trading calendar from 1990-12-19 to end_date via BaoStock."""
-    end_dt = end_date or _today_bjt()
-    rows = _bs_collect(bs.query_trade_dates, start_date=start_date, end_date=end_dt)  # CHANGED
-    records = [{"calendar_date": str(r[0]).strip(), "is_trading_day": 1 if str(r[1]).strip() == "1" else 0} for r in rows]
-    df = pd.DataFrame(records, columns=["calendar_date", "is_trading_day"]).drop_duplicates("calendar_date").sort_values("calendar_date").reset_index(drop=True)
-
-    trading_dates = df.loc[df["is_trading_day"] == 1, "calendar_date"].tolist()
+def _attach_calendar_neighbors(df: pd.DataFrame) -> pd.DataFrame:
+    """(Re)compute prev_trading_date / next_trading_date across the WHOLE calendar frame."""
+    if df.empty:
+        return df
+    out = df.copy()
+    out["calendar_date"] = out["calendar_date"].astype(str)
+    out = out.drop_duplicates("calendar_date").sort_values("calendar_date").reset_index(drop=True)
+    trading_dates = out.loc[out["is_trading_day"] == 1, "calendar_date"].tolist()
     trading_set = set(trading_dates)
     prev_map: Dict[str, Optional[str]] = {}
     next_map: Dict[str, Optional[str]] = {}
     last_td: Optional[str] = None
-    for dt_str in df["calendar_date"]:
+    for dt_str in out["calendar_date"]:
         prev_map[dt_str] = last_td
         if dt_str in trading_set:
             last_td = dt_str
         idx = bisect.bisect_right(trading_dates, dt_str)
         next_map[dt_str] = trading_dates[idx] if idx < len(trading_dates) else None
+    if last_td is not None:
+        # The final published session still resolves a successor from the holiday calendar so no
+        # projected row carries a null next_trading_date.
+        next_map[last_td] = next_cn_trading_day(last_td)
+    out["prev_trading_date"] = out["calendar_date"].map(prev_map)
+    out["next_trading_date"] = out["calendar_date"].map(next_map)
+    return out
 
-    df["prev_trading_date"] = df["calendar_date"].map(prev_map)
-    df["next_trading_date"] = df["calendar_date"].map(next_map)
-    return df
+
+def _projected_calendar_rows(start_day: str, extra_days: int) -> List[Dict[str, Any]]:
+    """Holiday-calendar rows for the projection window plus one closing trading session."""
+    extra = pd.date_range(start=start_day, periods=int(extra_days) + 1, freq="D")[1:]
+    rows = [
+        {"calendar_date": d.strftime("%Y-%m-%d"), "is_trading_day": 1 if is_cn_trading_day(d.strftime("%Y-%m-%d")) else 0}
+        for d in extra
+    ]
+    if not rows:
+        return rows
+    # One further trading session guarantees every projected trading row has a next session.
+    tail = date.fromisoformat(extra[-1].strftime("%Y-%m-%d")) + timedelta(days=1)
+    for _ in range(30):
+        is_open = is_cn_trading_day(tail.isoformat())
+        rows.append({"calendar_date": tail.isoformat(), "is_trading_day": 1 if is_open else 0})
+        if is_open:
+            break
+        tail += timedelta(days=1)
+    return rows
+
+
+def _extend_calendar_forward(df: pd.DataFrame, end_dt: str, extra_days: int = CALENDAR_FORWARD_EXTENSION_DAYS) -> pd.DataFrame:
+    """Append holiday-calendar sessions past end_dt so late announcements resolve a next session."""
+    if df.empty or int(extra_days) <= 0:
+        return df
+    start = max(str(df["calendar_date"].iloc[-1]), normalize_date_str(end_dt))
+    rows = _projected_calendar_rows(start, int(extra_days))
+    if not rows:
+        return df
+    combined = pd.concat([df, pd.DataFrame(rows)], ignore_index=True)
+    # prev/next columns must span end_dt AND every projected row, so recompute on the union.
+    return _attach_calendar_neighbors(combined)
+
+
+def fetch_dim_calendar(
+    start_date: str = LAKE_START_DATE, end_date: Optional[str] = None, *, extend_forward: bool = False,
+) -> pd.DataFrame:
+    """Fetch SSE/SZSE trading calendar from 1990-12-19 to end_date via BaoStock.
+
+    `extend_forward` appends a projected tail past end_date so announcements dated on the
+    latest session still resolve a next session; it is enabled for published lake updates.
+    """
+    end_dt = end_date or _today_bjt()
+    rows = _bs_collect(bs.query_trade_dates, start_date=start_date, end_date=end_dt)  # CHANGED
+    records = [{"calendar_date": str(r[0]).strip(), "is_trading_day": 1 if str(r[1]).strip() == "1" else 0} for r in rows]
+    df = pd.DataFrame(records, columns=["calendar_date", "is_trading_day"]).drop_duplicates("calendar_date").sort_values("calendar_date").reset_index(drop=True)
+    if extend_forward:
+        return _extend_calendar_forward(df, end_dt)
+    return _attach_calendar_neighbors(df)
 
 
 def build_dim_regime_limits() -> pd.DataFrame:
@@ -810,20 +928,21 @@ def _should_skip_financial_quarter(
 
 def _load_financials_stage_context(
     code: str, start_date: Optional[str], end_date: str
-) -> Tuple[Any, set, Dict[Tuple[int, int], Tuple[int, str]], str]:
-    ctx = getattr(_ACTIVE_FINANCIALS_CTX, "state", None) if start_date is not None else None
+) -> Tuple[Any, set, Dict[Tuple[int, int], Tuple[int, str]], str, bool]:
+    ctx = getattr(_ACTIVE_FINANCIALS_CTX, "state", None)
     if ctx is None:
-        return None, set(), {}, end_date
-    checkpoint, stage_dir, ctx_end = ctx
+        return None, set(), {}, end_date, False
+    checkpoint, stage_dir, ctx_end = ctx[0], ctx[1], ctx[2]
     checked_map = checkpoint.get_financials_quarters(code)
     stage_file = stage_dir / f"{code}.parquet"
+    stage_exists = stage_file.exists()
     existing_stats: set = set()
-    if stage_file.exists():
+    if stage_exists:
         try:
             existing_stats = set(pd.read_parquet(stage_file, columns=["stat_date"])["stat_date"].astype(str))
         except Exception:
             existing_stats = set()
-    return ctx, existing_stats, checked_map, ctx_end
+    return ctx, existing_stats, checked_map, ctx_end, stage_exists
 
 
 def _pending_financial_quarters(
@@ -854,43 +973,73 @@ def _collect_financials_records(
     end_yr: int,
     end_date: str,
     start_date: Optional[str],
-) -> List[Dict[str, Any]]:
-    ctx, existing_stats, checked_map, ctx_end = _load_financials_stage_context(code, start_date, end_date)
+    ctx: Any = None,
+    existing_stats: Optional[set] = None,
+    checked_map: Optional[Dict[Tuple[int, int], Tuple[int, str]]] = None,
+    ctx_end: str = "",
+) -> Tuple[List[Dict[str, Any]], List[Tuple[int, int, int, str]]]:
     quarters = _pending_financial_quarters(
-        start_yr, end_yr, end_date, start_date, ctx, existing_stats, checked_map, ctx_end,
+        start_yr, end_yr, end_date, start_date, ctx, existing_stats or set(), checked_map or {}, ctx_end or end_date,
     )
     records: List[Dict[str, Any]] = []
     updates: List[Tuple[int, int, int, str]] = []
     for yr, qtr in quarters:
         q_rows = _query_profit_quarter(code, yr, qtr)
         records.extend(q_rows)
-        updates.append((yr, qtr, 1 if q_rows else 0, ctx_end))
-    if ctx is not None:
-        ctx[0].mark_financials_quarters(code, updates)
-    return records
+        # NOTE: has_data is finalised later from rows surviving the pub_date filter.
+        updates.append((yr, qtr, 1 if q_rows else 0, ctx_end or end_date))
+    return records, updates
+
+
+def _finalize_financials_updates(
+    df: pd.DataFrame, updates: List[Tuple[int, int, int, str]]
+) -> List[Tuple[int, int, int, str]]:
+    """Downgrade ``has_data`` to 1 only for quarters with rows surviving ``pub_date``."""
+    if not updates:
+        return []
+    surviving = set(df["stat_date"].astype(str)) if (not df.empty and "stat_date" in df.columns) else set()
+    final: List[Tuple[int, int, int, str]] = []
+    for yr, qtr, has_data, checked_date in updates:
+        if has_data and _quarter_end_date(yr, qtr) not in surviving:
+            has_data = 0
+        final.append((yr, qtr, has_data, checked_date))
+    return final
 
 
 def _fetch_symbol_financials_pit(
     code: str, ipo_date: str, out_date: str, end_date: str, *, start_date: Optional[str] = None,
 ) -> pd.DataFrame:  # CHANGED
+    ctx, existing_stats, checked_map, ctx_end, stage_exists = _load_financials_stage_context(
+        code, start_date, end_date
+    )
+    # Full-history backfill when the symbol has no staging file yet (1-day window would
+    # permanently mark earlier quarters as already checked without any stored rows).
+    effective_start = None if (start_date is not None and not stage_exists) else start_date
+
     ipo_yr = int(ipo_date[:4]) if len(ipo_date) >= 4 else PROFIT_DATA_START_YEAR
     start_yr = max(PROFIT_DATA_START_YEAR, ipo_yr)
     end_yr = min(int(end_date[:4]), int(out_date[:4])) if len(out_date) >= 4 else int(end_date[:4])
-    if start_date is not None:  # CHANGED
-        start_yr = max(start_yr, int(start_date[:4]) - 1)
+    if effective_start is not None:  # CHANGED
+        start_yr = max(start_yr, int(effective_start[:4]) - 1)
 
-    records = _collect_financials_records(code, start_yr, end_yr, end_date, start_date)
+    records, updates = _collect_financials_records(
+        code, start_yr, end_yr, end_date, effective_start, ctx, existing_stats, checked_map, ctx_end,
+    )
 
     cols = [
         "code", "pub_date", "stat_date", "roe_avg", "np_margin", "gp_margin",
         "net_profit", "eps_ttm", "mb_revenue", "total_share", "liqa_share",
     ]
     df = pd.DataFrame(records, columns=cols)
-    if start_date is not None:  # CHANGED
-        df = df.loc[df["pub_date"].between(start_date, end_date)]
-    if df.empty:
-        return df
-    return df.drop_duplicates(["code", "pub_date", "stat_date"], keep="last").sort_values(["code", "pub_date", "stat_date"]).reset_index(drop=True)
+    if effective_start is not None and not df.empty:  # CHANGED
+        df = df.loc[df["pub_date"].between(effective_start, end_date)]
+    if not df.empty:
+        df = df.drop_duplicates(["code", "pub_date", "stat_date"], keep="last")
+        df = df.sort_values(["code", "pub_date", "stat_date"]).reset_index(drop=True)
+    final_updates = _finalize_financials_updates(df, updates)
+    if ctx is not None and final_updates:
+        ctx[3].setdefault(code, []).extend(final_updates)
+    return df
 
 
 # CHANGED
@@ -1036,9 +1185,12 @@ def _parse_cninfo_ann(
 
 
 def _build_cninfo_payload(stock_param: str, exchange: str, page_num: int, se_date: str) -> Dict[str, Any]:
+    exch = str(exchange or "").strip().lower()
+    # Accept either the market code ("sh"/"sz") or the CNINFO column name ("sse"/"szse").
+    column = exch if exch in ("sse", "szse") else ("sse" if exch == "sh" else "szse")
     return {
         "stock": stock_param, "tabName": "fulltext", "pageSize": 30, "pageNum": page_num,
-        "column": "sse" if exchange == "sh" else "szse", "category": "", "plate": "",
+        "column": column, "category": "", "plate": "",
         "seDate": se_date, "searchkey": "", "secid": "", "sortName": "", "sortType": "", "isHLtitle": "false",
     }
 
@@ -1103,6 +1255,71 @@ def _fetch_symbol_cninfo_events(
         if _cninfo_total_reached(body, page_num * payload["pageSize"]):
             break
     return pd.DataFrame(records, columns=cols)
+
+
+def _fetch_market_cninfo_events(
+    session: requests.Session,
+    trading_dates: List[str],
+    se_date: str,
+    *,
+    exchanges: Sequence[str] = ("sse", "szse"),
+    max_pages: int = DEFAULT_CNINFO_MAX_PAGES,
+    now_seen: Optional[str] = None,
+    breaker: Optional["_CninfoCircuitBreaker"] = None,
+) -> pd.DataFrame:
+    """Market-wide date-range CNINFO ingest (single sequential throttle, no symbol stampede)."""
+    cols = list(CNINFO_EVENT_COLUMNS)
+    records: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    page_limit = max(1, int(max_pages))
+    for column in exchanges:
+        for page_num in range(1, page_limit + 1):
+            if breaker is not None and breaker.is_tripped():
+                break
+            payload = _build_cninfo_payload("", column, page_num, se_date)
+            body: Optional[Dict[str, Any]] = None
+            while body is None:
+                try:
+                    body = _post_cninfo_page(session, payload, f"market:{column}", page_num)
+                except CninfoRateLimitError as exc:
+                    # Count each throttled page attempt toward the shared breaker; once it
+                    # trips the whole exchange loop unwinds instead of hammering CNINFO.
+                    if breaker is None:
+                        raise
+                    breaker.record_rate_limit(str(exc))
+                    if breaker.is_tripped():
+                        raise
+            anns = body.get("announcements") or []
+            before = len(seen_ids)
+            prefix = "sh" if column == "sse" else "sz"
+            for ann in anns:
+                sec_code = str(ann.get("secCode") or "").strip()
+                if not re.fullmatch(r"[0-9]{6}", sec_code):
+                    continue
+                code = f"{prefix}.{sec_code}"
+                if not is_main_board_stock(code):
+                    continue
+                rec = _parse_cninfo_ann(ann, code, trading_dates, True, now_seen)
+                if rec and rec["announcement_id"] not in seen_ids:
+                    seen_ids.add(rec["announcement_id"])
+                    records.append(rec)
+            if (
+                not anns
+                or not body.get("hasMore")
+                or len(seen_ids) == before
+                or _cninfo_total_reached(body, page_num * payload["pageSize"])
+            ):
+                break
+            if CNINFO_MARKET_PAGE_SLEEP:
+                time.sleep(CNINFO_MARKET_PAGE_SLEEP)
+    if not records:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(records, columns=cols)
+    return df.drop_duplicates(["code", "announcement_id"], keep="last").reset_index(drop=True)
+
+
+# Marker used by ``_sync_daily_cninfo`` to detect an injected symbol-level fetcher.
+_ORIGINAL_FETCH_SYMBOL_CNINFO = _fetch_symbol_cninfo_events
 
 
 def _merge_cninfo_frames(frames: List[pd.DataFrame]) -> pd.DataFrame:
@@ -1178,6 +1395,27 @@ class LakeManager:
     def _stage_path(self, stage: str, code: str) -> Path:
         return self.staging_dir / stage / f"{code}.parquet"
 
+    def _write_calendar_guarded(self, dim_cal: pd.DataFrame) -> bool:
+        """Persist ``dim_calendar.parquet`` unless it would truncate existing coverage.
+
+        BaoStock occasionally returns a short (e.g. 10,000-row) calendar window; writing it
+        over a full-history calendar destroys the PIT range used by CNINFO deferral.
+        """
+        path = self.lake_dir / "dim_calendar.parquet"
+        if path.exists():
+            try:
+                existing_rows = int(len(pd.read_parquet(path, columns=["calendar_date"])))
+            except Exception:
+                existing_rows = 0
+            if existing_rows and int(len(dim_cal)) < existing_rows:
+                print(
+                    f"Refusing to overwrite dim_calendar.parquet: new rows {len(dim_cal)} < existing {existing_rows}",
+                    file=sys.stderr, flush=True,
+                )
+                return False
+        _atomic_write_parquet(dim_cal, path)
+        return True
+
     def _read_nonempty_stage_frames(
         self, stage: str, codes: Sequence[str], *, filters=None,
     ) -> List[pd.DataFrame]:  # CHANGED
@@ -1220,7 +1458,11 @@ class LakeManager:
             part_path = target_root / f"year={yr_int}" / "data.parquet"
             part = grp.drop(columns=["year"]).reset_index(drop=True)
             part = self._merge_published_partition(part_path, part, stage, only_years, dedup_cols, sort_cols)  # CHANGED
-            _atomic_write_parquet(part, part_path)
+            if stage == "cninfo_events":  # CHANGED: explicit Arrow string schema (fixes live ConversionException)
+                part, schema = _cninfo_publish_frame(part)
+                _atomic_write_parquet(part, part_path, schema=schema)
+            else:
+                _atomic_write_parquet(part, part_path)
         return int(len(full_df))
 
     def _merge_published_partition(
@@ -1311,8 +1553,7 @@ class LakeManager:
 
     def register_duckdb_views(self) -> None:
         """Create or refresh SQL views in ashare_lake.duckdb over all Parquet tables."""
-        con = duckdb.connect(str(self.duckdb_path))
-        try:
+        with _open_duckdb(self.duckdb_path) as con:
             def _sql_path(p: Path) -> str:
                 return p.resolve().as_posix().replace("'", "''")
 
@@ -1325,9 +1566,10 @@ class LakeManager:
                 part_dir = self.lake_dir / part_tbl
                 if part_dir.exists() and list(part_dir.glob("year=*/*.parquet")):
                     glob_pat = _sql_path(part_dir / "year=*" / "*.parquet")
-                    con.execute(f"CREATE OR REPLACE VIEW {part_tbl} AS SELECT * FROM read_parquet('{glob_pat}', hive_partitioning=true)")
-        finally:
-            con.close()
+                    con.execute(
+                        f"CREATE OR REPLACE VIEW {part_tbl} AS "
+                        f"SELECT * FROM read_parquet('{glob_pat}', hive_partitioning=true, union_by_name=true)"  # CHANGED
+                    )
 
     def _run_stage(
         self,
@@ -1342,6 +1584,9 @@ class LakeManager:
         stage_file = self._stage_path(stage, code)
         if not force and self.checkpoint.is_done(code, stage, mode=mode, max_pages=max_pages) and stage_file.exists():
             return None, 0, 1, None
+        pending: Dict[str, List[Tuple[int, int, int, str]]] = {}
+        if stage == "financials_pit":  # CHANGED: defer quarter marks until the parquet write succeeds
+            _ACTIVE_FINANCIALS_CTX.state = (self.checkpoint, self.staging_dir / stage, _today_bjt(), pending)
         try:
             df = loader_fn()
             if stage == "cninfo_events" and stage_file.exists():  # CHANGED
@@ -1349,11 +1594,16 @@ class LakeManager:
                 if not previous.empty:
                     df = _merge_cninfo_frames([previous, df])
             _atomic_write_parquet(df, stage_file)
+            if stage == "financials_pit" and pending.get(code):  # CHANGED
+                self.checkpoint.mark_financials_quarters(code, pending[code])
             self.checkpoint.mark_task(code, stage, "DONE", len(df), mode=mode, max_pages=max_pages)
             return df, 1, 0, None
         except Exception as exc:
             self.checkpoint.mark_task(code, stage, "FAILED", 0, str(exc), mode=mode, max_pages=max_pages)
             return None, 0, 0, f"{code}:{stage}:{exc}"
+        finally:
+            if stage == "financials_pit":
+                _ACTIVE_FINANCIALS_CTX.state = None
 
     def _process_symbol_stages(
         self,
@@ -1553,7 +1803,10 @@ class LakeManager:
             sessions.enter_context(_baostock_session())  # CHANGED
             dim_inst = fetch_dim_instrument(codes_filter=target_codes)
             _atomic_write_parquet(dim_inst, self.lake_dir / "dim_instrument.parquet")
-            dim_cal = fetch_dim_calendar(start_date=LAKE_START_DATE, end_date=end_dt)
+            dim_cal = _extend_calendar_forward(
+                fetch_dim_calendar(start_date=LAKE_START_DATE, end_date=end_dt), end_dt
+            )
+            self._write_calendar_guarded(dim_cal)  # CHANGED
             _atomic_write_parquet(build_dim_regime_limits(), self.lake_dir / "dim_regime_limits.parquet")
             trading_dates = dim_cal.loc[dim_cal["is_trading_day"] == 1, "calendar_date"].tolist()  # CHANGED
             if baostock_workers > 1 and phase != "enrich":  # CHANGED
@@ -1670,12 +1923,78 @@ class LakeManager:
         self, active_codes: List[str], start_dt: str, end_dt: str, trading_dates: List[str], workers: int,
     ) -> Tuple[set, List[str], List[str]]:  # CHANGED
         se_date = f"{start_dt}~{end_dt}"
-        if active_codes:
-            with requests.Session() as session:
-                session.headers.update(CNINFO_HEADERS)
-                _preload_cninfo_org_ids(session, self.checkpoint)
-
+        if not active_codes:
+            return set(), [], []
         breaker = _CninfoCircuitBreaker(CNINFO_CIRCUIT_BREAKER_THRESHOLD)
+
+        # An injected symbol-level fetcher (tests / callers) keeps the legacy per-symbol path.
+        if _fetch_symbol_cninfo_events is not _ORIGINAL_FETCH_SYMBOL_CNINFO:
+            return self._sync_daily_cninfo_per_symbol(
+                active_codes, se_date, trading_dates, workers, breaker,
+            )
+        return self._sync_daily_cninfo_market_wide(
+            active_codes, se_date, trading_dates, breaker,
+        )
+
+    def _sync_daily_cninfo_market_wide(
+        self, active_codes: List[str], se_date: str, trading_dates: List[str], breaker: _CninfoCircuitBreaker,
+    ) -> Tuple[set, List[str], List[str]]:
+        """Market-wide date-range hisAnnouncement/query (sequential, throttled, no 403 stampede)."""
+        years: set = set()
+        errors: List[str] = []
+        warnings: List[str] = []
+        exchanges = sorted({
+            _CNINFO_COLUMN[parse_main_board_code(code)[0]]
+            for code in active_codes if is_main_board_stock(code)
+        }) or ["sse", "szse"]
+        now_seen = _now_iso_bjt()
+        with requests.Session() as session:
+            session.headers.update(CNINFO_HEADERS)
+            _preload_cninfo_org_ids(session, self.checkpoint)
+            for column in exchanges:
+                if breaker.is_tripped():
+                    break
+                try:
+                    df = _fetch_market_cninfo_events(
+                        session, trading_dates, se_date, exchanges=[column],
+                        max_pages=DEFAULT_CNINFO_MAX_PAGES, now_seen=now_seen, breaker=breaker,
+                    )
+                    breaker.record_success()
+                except CninfoRateLimitError as exc:
+                    if breaker.record_rate_limit(str(exc)):
+                        print(
+                            f"CNINFO circuit breaker tripped after {breaker.threshold} consecutive rate-limit responses: {exc}",
+                            file=sys.stderr, flush=True,
+                        )
+                    warnings.append(f"cninfo_daily:{column}:cninfo_rate_limit:{exc}")
+                    continue
+                except Exception as exc:
+                    errors.append(f"cninfo_daily:{column}:{exc}")
+                    continue
+                if df.empty:
+                    continue
+                for code, grp in df.groupby("code", sort=True):
+                    grp = grp.reset_index(drop=True)
+                    stage_file = self._stage_path("cninfo_events", str(code))
+                    merged = (
+                        _merge_cninfo_frames([pd.read_parquet(stage_file), grp]) if stage_file.exists() else grp
+                    )
+                    _atomic_write_parquet(merged, stage_file)
+                    years.update(int(year) for year in grp["year"].unique())
+        if breaker.is_tripped():
+            warnings.append(
+                f"CNINFO circuit breaker tripped ({breaker.threshold} consecutive HTTP 403/429); "
+                f"remaining exchanges skipped for {se_date}"
+            )
+        return years, errors, warnings
+
+    def _sync_daily_cninfo_per_symbol(
+        self, active_codes: List[str], se_date: str, trading_dates: List[str], workers: int,
+        breaker: _CninfoCircuitBreaker,
+    ) -> Tuple[set, List[str], List[str]]:
+        with requests.Session() as session:
+            session.headers.update(CNINFO_HEADERS)
+            _preload_cninfo_org_ids(session, self.checkpoint)
 
         def fetch(session: requests.Session, code: str):
             if breaker.is_tripped():
@@ -1727,27 +2046,48 @@ class LakeManager:
         legacy_start = (date.fromisoformat(legacy_end) + timedelta(days=1)).isoformat() if legacy_end else end_dt
         last_bar = None
         if self.duckdb_path.exists():
-            con = duckdb.connect(str(self.duckdb_path), read_only=True)
             try:
-                if con.execute("SELECT 1 FROM information_schema.views WHERE table_name = 'fact_daily_bfq'").fetchone():
-                    last_bar = con.execute("SELECT MAX(trade_date) FROM fact_daily_bfq").fetchone()[0]
-            finally:
-                con.close()
+                with _open_duckdb(self.duckdb_path, read_only=True) as con:
+                    if con.execute("SELECT 1 FROM information_schema.views WHERE table_name = 'fact_daily_bfq'").fetchone():
+                        last_bar = con.execute("SELECT MAX(trade_date) FROM fact_daily_bfq").fetchone()[0]
+            except Exception as exc:  # CHANGED: never fail the daily run on a DuckDB lock/read error
+                print(f"DuckDB last-bar probe failed ({exc}); falling back to checkpoint window", file=sys.stderr, flush=True)
         # Freeze the initial window so a partial publish cannot advance it on retry.
         start_dt = min(legacy_start, end_dt, str(last_bar or end_dt))  # CHANGED
         self.checkpoint.set_meta("daily_initial_start_date", start_dt)
         return start_dt
 
+    def _prior_stage_close_map(self, codes: Sequence[str], start_dt: str) -> Dict[str, float]:
+        """ONE DuckDB pass over the staged daily bars -> {code: last close before start_dt}.
+
+        The old per-symbol version re-globbed every staging parquet inside the symbol loop
+        (O(N^2) ~9M file reads on a full lake). Grouping by code makes the daily update a
+        single scan plus O(1) lookups.
+        """
+        wanted = {str(c) for c in codes if self._stage_path("daily_bfq", str(c)).exists()}
+        if not wanted:
+            return {}
+        stage_glob = (self.staging_dir / "daily_bfq" / "*.parquet").resolve().as_posix().replace("'", "''")
+        con = duckdb.connect(":memory:")
+        try:
+            rows = con.execute(
+                f"SELECT code, arg_max(close, trade_date) FROM read_parquet('{stage_glob}', union_by_name=true) "
+                "WHERE trade_date < ? GROUP BY code",
+                [start_dt],
+            ).fetchall()
+        except Exception:
+            return {}
+        finally:
+            con.close()
+        out: Dict[str, float] = {}
+        for code, val in rows:
+            if str(code) in wanted and val is not None and pd.notna(val) and float(val) > 0:
+                out[str(code)] = float(val)
+        return out
+
     def _prior_stage_close(self, code: str, start_dt: str) -> Optional[float]:
-        stage_file = self._stage_path("daily_bfq", code)
-        if not stage_file.exists():
-            return None
-        df = pd.read_parquet(stage_file)
-        prior = df[df["trade_date"] < start_dt].sort_values("trade_date")
-        if prior.empty:
-            return None
-        val = prior.iloc[-1]["close"]
-        return float(val) if pd.notna(val) and float(val) > 0 else None
+        """Standalone single-symbol lookup (kept for callers outside the batch loop)."""
+        return self._prior_stage_close_map([code], start_dt).get(str(code))
 
     def _collect_daily_bfq(
         self, active_codes: List[str], start_dt: str, end_dt: str
@@ -1755,13 +2095,15 @@ class LakeManager:
         staged, years, errors = {}, set(), []
         if start_dt > end_dt:
             return staged, years, errors
+        # One batch scan for every symbol's prior close (never per symbol).
+        prior_closes = self._prior_stage_close_map(active_codes, start_dt)
         for idx, code in enumerate(active_codes):
             if idx > 0 and idx % BAOSTOCK_RELOGIN_INTERVAL == 0:
                 _refresh_baostock()
             try:
                 corp_path = self._stage_path("corp_actions", code)
                 corp_df = pd.read_parquet(corp_path) if corp_path.exists() else pd.DataFrame()
-                prior_close = self._prior_stage_close(code, start_dt)
+                prior_close = prior_closes.get(str(code))
                 inc_df = _fetch_symbol_daily_bfq(code, start_dt, end_dt, corp_df, initial_prev_close=prior_close)
                 if not inc_df.empty:
                     staged[code] = inc_df
@@ -1774,8 +2116,9 @@ class LakeManager:
         self, active: pd.DataFrame, start_dt: str, end_dt: str, stage: str, fetch, keys: List[str],
     ) -> List[str]:  # CHANGED
         errors = []
+        pending: Dict[str, List[Tuple[int, int, int, str]]] = {}
         if stage == "financials_pit":
-            _ACTIVE_FINANCIALS_CTX.state = (self.checkpoint, self.staging_dir / "financials_pit", end_dt)
+            _ACTIVE_FINANCIALS_CTX.state = (self.checkpoint, self.staging_dir / stage, end_dt, pending)
         try:
             for idx, inst in enumerate(active.itertuples(index=False)):
                 if idx > 0 and idx % BAOSTOCK_RELOGIN_INTERVAL == 0:
@@ -1787,6 +2130,9 @@ class LakeManager:
                     path = self._stage_path(stage, inst.code)
                     frames = [pd.read_parquet(path), inc] if path.exists() else [inc]
                     _atomic_write_parquet(self._concat_flat_frames(frames, keys, keys, inc.columns), path)
+                    if stage == "financials_pit" and pending.get(inst.code):
+                        # Persist quarter marks only after the staging write succeeded.
+                        self.checkpoint.mark_financials_quarters(inst.code, pending.pop(inst.code))
                 except Exception as exc:
                     errors.append(f"{inst.code}:{stage}_daily:{exc}")
         finally:
@@ -1873,10 +2219,14 @@ class LakeManager:
     ) -> Tuple[pd.DataFrame, pd.DataFrame, List[str], str, str, Dict[str, pd.DataFrame], set, List[str], bool]:
         with _baostock_session():
             dim_inst = self._refresh_daily_instruments(dim_inst_path)
-            dim_cal = fetch_dim_calendar(start_date=LAKE_START_DATE, end_date=requested_end)
-            trading_dates = dim_cal.loc[dim_cal["is_trading_day"].eq(1) & dim_cal["calendar_date"].le(requested_end), "calendar_date"].tolist()
+            dim_cal = _extend_calendar_forward(
+                fetch_dim_calendar(start_date=LAKE_START_DATE, end_date=requested_end), requested_end
+            )
+            # Keep the projected tail in trading_dates so post-close/DATE_ONLY CNINFO events on
+            # the latest session resolve to the next session instead of PENDING_CALENDAR.
+            trading_dates = dim_cal.loc[dim_cal["is_trading_day"].eq(1), "calendar_date"].tolist()
             active = dim_inst.loc[dim_inst["status"] == 1]
-            end_dt = max(trading_dates, default="")
+            end_dt = max((d for d in trading_dates if d <= requested_end), default="")
             start_dt = self._resolve_daily_start(end_dt) if end_dt else requested_end
             staged, affected_years, failed, bars_ready = {}, set(), [], False
             if end_dt and start_dt <= end_dt:
@@ -1905,7 +2255,7 @@ class LakeManager:
                 active_codes, dim_inst["code"].tolist(), start_dt, end_dt, trading_dates, affected_years, cninfo_workers,
             )
             failed.extend(cn_errs)
-        _atomic_write_parquet(dim_cal, self.lake_dir / "dim_calendar.parquet")
+        self._write_calendar_guarded(dim_cal)  # CHANGED
         self._backfill_pending_cninfo_calendar(trading_dates)
         self.register_duckdb_views()
 
@@ -1914,7 +2264,7 @@ class LakeManager:
             instruments_count=int(len(dim_inst)), calendar_rows=int(len(dim_cal)),
             daily_bfq_rows=bfq_rows, corp_actions_rows=corp_rows, financials_pit_rows=fin_rows,
             cninfo_events_rows=cn_rows, tasks_executed=len(staged), tasks_skipped_cached=0, failed_tasks=failed,
-            cninfo_status="degraded" if (cn_warnings or any(":cninfo" in f for f in failed)) else "ok",
+            cninfo_status="degraded" if (cn_warnings or any("cninfo" in f.lower() for f in failed)) else "ok",
             cninfo_warnings=cn_warnings,
         )
         run_status = "COMPLETED" if not (failed or cn_warnings) else "COMPLETED_WITH_WARNINGS"

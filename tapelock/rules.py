@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -16,6 +16,10 @@ MIN_COMMISSION = Decimal("5.00")
 STAMP_DUTY_RATE = Decimal("0.0005")
 TRANSFER_FEE_RATE = Decimal("0.00001")
 
+# Stamp duty was halved from 0.10% to 0.05% effective 2023-08-28 (MOF/STA Notice 2023 No.39).
+STAMP_DUTY_HALVED_EFFECTIVE_DATE = "2023-08-28"
+STAMP_DUTY_RATE_LEGACY = Decimal("0.0010")
+
 _MAIN_BOARD_RE = re.compile(r"^(?:sh\.60|sz\.00)[0-9]{4}$", re.ASCII)
 _BARE_MAIN_BOARD_RE = re.compile(r"^(?:60|00)[0-9]{4}$", re.ASCII)
 
@@ -23,6 +27,47 @@ ST_EFFECTIVE_DATE = "1998-04-22"
 PRICE_LIMIT_EFFECTIVE_DATE = "1996-12-16"
 REGISTRATION_IPO_EFFECTIVE_DATE = "2023-04-10"
 ST_TEN_PCT_EFFECTIVE_DATE = "2026-07-06"
+
+# Statutory SSE/SZSE market holidays used to synthesise forward sessions beyond
+# published calendar coverage (calendar refresh can lag the latest session).
+CN_MARKET_HOLIDAYS: frozenset[str] = frozenset({
+    # 2024
+    "2024-01-01", "2024-02-09", "2024-02-12", "2024-02-13", "2024-02-14", "2024-02-15", "2024-02-16",
+    "2024-04-04", "2024-04-05", "2024-05-01", "2024-05-02", "2024-05-03",
+    "2024-06-10", "2024-09-16", "2024-09-17",
+    "2024-10-01", "2024-10-02", "2024-10-03", "2024-10-04", "2024-10-07",
+    # 2025
+    "2025-01-01", "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31", "2025-02-03", "2025-02-04",
+    "2025-04-04", "2025-05-01", "2025-05-02", "2025-05-05", "2025-06-02",
+    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08",
+    # 2026
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+    "2026-04-06", "2026-05-01", "2026-05-04", "2026-05-05", "2026-06-19", "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027
+    "2027-01-01", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
+    "2027-04-05", "2027-05-03", "2027-05-04", "2027-05-05", "2027-06-09", "2027-09-15",
+    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
+})
+
+
+def is_cn_trading_day(trade_date: Union[str, date]) -> bool:
+    """Return True when trade_date is a weekday that is not a statutory market holiday."""
+    dt = normalize_date_str(trade_date)
+    if date.fromisoformat(dt).weekday() >= 5:
+        return False
+    return dt not in CN_MARKET_HOLIDAYS
+
+
+def next_cn_trading_day(after_date: Union[str, date]) -> str:
+    """Return the first trading session strictly after after_date (holiday-calendar aware)."""
+    nxt = date.fromisoformat(normalize_date_str(after_date)) + timedelta(days=1)
+    for _ in range(30):
+        if is_cn_trading_day(nxt):
+            return nxt.isoformat()
+        nxt += timedelta(days=1)
+    return nxt.isoformat()
 
 
 def to_decimal(value: Any) -> Decimal:
@@ -48,10 +93,21 @@ def q6(value: Any) -> Decimal:
 
 
 def normalize_date_str(trade_date: Union[str, date]) -> str:
-    """Normalize a date or YYYY-MM-DD string to ISO YYYY-MM-DD."""
+    """Normalize a date or YYYY-MM-DD string to ISO YYYY-MM-DD (time components always stripped).
+
+    `datetime` (and its pandas.Timestamp subclass) is a subclass of `date`, whose `.isoformat()`
+    keeps the time part (`2026-01-05T14:40:00`). Left in place, that string breaks T+1 string
+    comparisons such as `Lot.is_sellable_on()` (`'2026-01-05T14:40:00' > '2026-01-05'`), so any
+    datetime-like input is collapsed to a pure calendar date.
+    """
+    if isinstance(trade_date, datetime):
+        return trade_date.date().isoformat()
     if isinstance(trade_date, date):
         return trade_date.isoformat()
     s = str(trade_date).strip()
+    for sep in ("T", " "):
+        if sep in s:
+            s = s.split(sep, 1)[0]
     if len(s) >= 10:
         s = s[:10]
     date.fromisoformat(s)
@@ -95,14 +151,27 @@ def normalize_main_board_symbol(symbol: str) -> str:
 def _ipo_price_limits(
     dt: str, ref: Decimal, trading_day_index: Optional[int]
 ) -> Optional[Tuple[Optional[Decimal], Optional[Decimal]]]:
-    """Return IPO price-limit tuple if IPO rule applies on dt, else None to fall through."""
+    """Return IPO price-limit tuple if IPO rule applies on dt, else None to fall through.
+
+    `trading_day_index` is required: without it an IPO rule cannot be attributed to a
+    specific listing session, so the caller falls through to the standard limits.
+    """
+    if trading_day_index is None:
+        return None
     if dt >= REGISTRATION_IPO_EFFECTIVE_DATE:
-        if trading_day_index is None or 1 <= trading_day_index <= 5:
+        if 1 <= trading_day_index <= 5:
             return None, None
         return None
-    if trading_day_index is None or trading_day_index == 1:
+    if trading_day_index == 1:
         return q2(ref * Decimal("1.44")), q2(ref * Decimal("0.64"))
     return None
+
+
+def _ipo_event_day_index(event_type: str, trading_day_index: Optional[int]) -> Optional[int]:
+    """IPO_DAY1 pins the index to day 1; generic IPO requires an explicit trading_day_index."""
+    if event_type == "IPO_DAY1":
+        return 1 if trading_day_index is None else int(trading_day_index)
+    return None if trading_day_index is None else int(trading_day_index)
 
 
 def _validate_limit_inputs(exchange: str, trade_date: Union[str, date], ref_price: Any) -> Tuple[str, Decimal]:
@@ -131,7 +200,7 @@ def get_price_limits(
     if dt < PRICE_LIMIT_EFFECTIVE_DATE or ev in ("DELISTING_DAY1", "RELISTING_DAY1", "NO_LIMIT", "IPO_NO_LIMIT"):
         return None, None
     if ev in ("IPO", "IPO_DAY1"):
-        ipo_lim = _ipo_price_limits(dt, ref, trading_day_index)
+        ipo_lim = _ipo_price_limits(dt, ref, _ipo_event_day_index(ev, trading_day_index))
         if ipo_lim is not None:
             return ipo_lim
 
@@ -140,15 +209,28 @@ def get_price_limits(
     return q2(ref * (Decimal("1") + rate)), q2(ref * (Decimal("1") - rate))
 
 
+def stamp_duty_rate(trade_date: Optional[Union[str, date]] = None) -> Decimal:
+    """Return the statutory SELL-side stamp duty rate for ``trade_date``.
+
+    0.10% through 2023-08-27 and 0.05% from 2023-08-28 onward. ``None`` keeps the
+    current (post-2023-08-28) rate for backward compatibility.
+    """
+    if trade_date is None:
+        return STAMP_DUTY_RATE
+    dt = normalize_date_str(trade_date) if not isinstance(trade_date, date) else trade_date.isoformat()
+    return STAMP_DUTY_RATE_LEGACY if dt < STAMP_DUTY_HALVED_EFFECTIVE_DATE else STAMP_DUTY_RATE
+
+
 def calc_fee(
     amount: Union[Decimal, float, int, str],
     side: str,
     include_transfer_fee: bool = False,
+    trade_date: Optional[Union[str, date]] = None,
 ) -> Decimal:
     """Calculate A-share trading fee using exact Decimal ROUND_HALF_UP.
 
     - Commission: 0.025% with 5.00 RMB minimum per order (BUY and SELL).
-    - Stamp duty: 0.05% on SELL only.
+    - Stamp duty: 0.10% on SELL through 2023-08-27, 0.05% from 2023-08-28 on.
     - Transfer fee (optional): 0.001% (BUY and SELL) when include_transfer_fee=True.
     """
     side_clean = str(side).strip().upper()
@@ -161,7 +243,8 @@ def calc_fee(
 
     comm_raw = q2(amt * COMMISSION_RATE)
     commission = max(MIN_COMMISSION, comm_raw)
-    stamp_duty = q2(amt * STAMP_DUTY_RATE) if side_clean == "SELL" else Decimal("0.00")
+    rate = stamp_duty_rate(trade_date)
+    stamp_duty = q2(amt * rate) if side_clean == "SELL" else Decimal("0.00")
     transfer_fee = q2(amt * TRANSFER_FEE_RATE) if include_transfer_fee else Decimal("0.00")
     return q2(commission + stamp_duty + transfer_fee)
 

@@ -85,20 +85,76 @@ def _git_checked(repo_dir: Path, args: Sequence[str], label: str, *, git_runner:
         raise RuntimeError(f"{label} failed: {res.stderr.strip() or res.stdout.strip()}")
 
 
+def _fetch_remote_branch(repo_dir: Path, branch: str, *, git_runner: GitRunner) -> bool:  # CHANGED
+    """Fetch remote `branch` into `refs/remotes/origin/<branch>` even for single-branch clones."""
+    remote_ref = f"refs/heads/{branch}"
+    refspec = f"+{remote_ref}:refs/remotes/origin/{branch}"
+    fetch = _git_push_with_proxy_fallback(repo_dir, ["fetch", "origin", refspec], timeout=30, git_runner=git_runner)
+    if fetch.returncode == 0:
+        # Only report success when the tracking ref really exists; a fetch that silently
+        # skips an unborn/empty remote branch must not send the caller into `checkout -B`.
+        tracking = git_runner(
+            repo_dir, ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], 45,
+        )
+        return tracking.returncode == 0
+    lookup = _git_push_with_proxy_fallback(
+        repo_dir, ["ls-remote", "--exit-code", "origin", remote_ref], timeout=30, git_runner=git_runner,
+    )
+    if lookup.returncode == 2:
+        return False  # empty/fresh remote or the branch simply does not exist yet
+    if lookup.returncode == 0 and not lookup.stdout.strip():
+        return False
+    raise RuntimeError(f"git fetch {branch} failed: {fetch.stderr.strip() or fetch.stdout.strip()}")
+
+
+def _is_unborn_head(repo_dir: Path, *, git_runner: GitRunner) -> bool:
+    """True when HEAD points at a branch with no commits yet (fresh init / clone of empty remote)."""
+    return git_runner(repo_dir, ["rev-parse", "--verify", "--quiet", "HEAD"], 45).returncode != 0
+
+
+def _local_branch_exists(repo_dir: Path, branch: str, *, git_runner: GitRunner) -> bool:
+    return git_runner(
+        repo_dir, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], 45,
+    ).returncode == 0
+
+
+def _repoint_unborn_head(repo_dir: Path, branch: str, *, git_runner: GitRunner) -> bool:
+    """Move an unborn HEAD (fresh init / clone of empty remote) onto the deploy branch."""
+    if git_runner(repo_dir, ["checkout", "-B", branch], 45).returncode == 0:
+        return True
+    return git_runner(repo_dir, ["symbolic-ref", "HEAD", f"refs/heads/{branch}"], 45).returncode == 0
+
+
+def _create_orphan_branch(repo_dir: Path, branch: str, *, git_runner: GitRunner) -> None:
+    """Start a brand-new orphan deploy branch (no inherited files) from existing history."""
+    orphan = git_runner(repo_dir, ["checkout", "--orphan", branch], 45)
+    if orphan.returncode != 0:
+        raise RuntimeError(f"git checkout --orphan {branch} failed: {orphan.stderr.strip() or orphan.stdout.strip()}")
+    git_runner(repo_dir, ["reset"], 45)
+
+
 def _ensure_branch_checked_out(repo_dir: Path, branch: str, *, git_runner: GitRunner) -> None:
     """Switch an existing Pages repo checkout onto `branch` (e.g. migrating main -> gh-pages)."""
     cur = git_runner(repo_dir, ["symbolic-ref", "--short", "HEAD"], 45)
-    if cur.returncode == 0 and cur.stdout.strip() == branch:
+    on_branch = cur.returncode == 0 and cur.stdout.strip() == branch  # CHANGED
+    if _local_branch_exists(repo_dir, branch, git_runner=git_runner):
+        if not on_branch:  # CHANGED
+            _git_checked(repo_dir, ["checkout", "-f", branch], f"git checkout {branch}", git_runner=git_runner)
         return
-    if git_runner(repo_dir, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], 45).returncode == 0:
-        _git_checked(repo_dir, ["checkout", "-f", branch], f"git checkout {branch}", git_runner=git_runner)
+    if _fetch_remote_branch(repo_dir, branch, git_runner=git_runner):  # CHANGED
+        _git_checked(  # CHANGED
+            repo_dir, ["checkout", "-f", "-B", branch, f"refs/remotes/origin/{branch}"],
+            f"git checkout -B {branch}", git_runner=git_runner,
+        )
         return
-    _git_push_with_proxy_fallback(repo_dir, ["fetch", "origin", branch], timeout=30, git_runner=git_runner)
-    if git_runner(repo_dir, ["rev-parse", "--verify", f"origin/{branch}"], 45).returncode == 0:
-        _git_checked(repo_dir, ["checkout", "-B", branch, f"origin/{branch}"], f"git checkout -B {branch}", git_runner=git_runner)
+    if on_branch:  # CHANGED
         return
-    _git_checked(repo_dir, ["checkout", "--orphan", branch], f"git checkout --orphan {branch}", git_runner=git_runner)
-    git_runner(repo_dir, ["reset"], 45)
+    # Fresh/empty repo: repoint the unborn HEAD instead of forcing an unnecessary --orphan.
+    if _is_unborn_head(repo_dir, git_runner=git_runner) and _repoint_unborn_head(
+        repo_dir, branch, git_runner=git_runner
+    ):
+        return
+    _create_orphan_branch(repo_dir, branch, git_runner=git_runner)
 
 
 def _ensure_repo_initialized(
@@ -134,8 +190,7 @@ def _ensure_repo_initialized(
     elif rem_get.stdout.strip() != remote_url:
         git_runner(repo_dir, ["remote", "set-url", "origin", remote_url], 45)
 
-    if is_existing:
-        _ensure_branch_checked_out(repo_dir, branch, git_runner=git_runner)
+    _ensure_branch_checked_out(repo_dir, branch, git_runner=git_runner)  # CHANGED
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -302,12 +357,26 @@ def _amend_and_push_existing(target_repo: Path, branch: str, git_runner: GitRunn
         amend = git_runner(target_repo, ["commit", "--amend", "--no-edit", "--reset-author"], 45)
         if amend.returncode != 0:
             raise RuntimeError(f"git commit --amend failed: {amend.stderr.strip() or amend.stdout.strip()}")
-    has_remote = git_runner(target_repo, ["rev-parse", "--verify", f"origin/{branch}"], 45).returncode == 0
-    if not has_remote:
-        _git_push_with_proxy_fallback(target_repo, ["fetch", "origin", branch], timeout=30, git_runner=git_runner)
-        has_remote = git_runner(target_repo, ["rev-parse", "--verify", f"origin/{branch}"], 45).returncode == 0
-    args = ["push", "--force-with-lease", "origin", branch] if has_remote else ["push", "-u", "origin", branch]
+    if _fetch_remote_branch(target_repo, branch, git_runner=git_runner):  # CHANGED
+        # Git resolves an implicit lease using the remote's configured fetch mappings.  # CHANGED
+        fetch_config = git_runner(target_repo, ["config", "--get-all", "remote.origin.fetch"], 45)  # CHANGED
+        mappings = {line.lstrip("+") for line in fetch_config.stdout.splitlines()}  # CHANGED
+        branch_mapping = f"refs/heads/{branch}:refs/remotes/origin/{branch}"  # CHANGED
+        if branch_mapping not in mappings and "refs/heads/*:refs/remotes/origin/*" not in mappings:  # CHANGED
+            _git_checked(  # CHANGED
+                target_repo, ["remote", "set-branches", "--add", "origin", branch],
+                "git remote set-branches", git_runner=git_runner,
+            )
+        args = ["push", "--force-with-lease", "origin", branch]  # CHANGED
+    else:  # CHANGED
+        args = ["push", "-u", "origin", branch]  # CHANGED
     return _git_push_with_proxy_fallback(target_repo, args, git_runner=git_runner)
+
+
+def _is_push_rejection(push: subprocess.CompletedProcess) -> bool:
+    """True when the remote rejected the push because its branch already has other history."""
+    err_txt = f"{push.stderr or ''}\n{push.stdout or ''}".lower()
+    return any(tok in err_txt for tok in ("non-fast-forward", "fetch first", "updates were rejected"))
 
 
 def _commit_and_push_pages(
@@ -327,6 +396,13 @@ def _commit_and_push_pages(
         if cmt.returncode != 0:
             raise RuntimeError(f"git commit failed: {cmt.stderr.strip() or cmt.stdout.strip()}")
         push = _git_push_with_proxy_fallback(target_repo, ["push", "-u", "origin", branch], git_runner=git_runner)
+        if push.returncode != 0 and _is_push_rejection(push):
+            # A fresh remote whose deploy branch already exists with unrelated history (or a
+            # stale local orphan tip): re-read the remote tip, then lease-force our first deploy.
+            if _fetch_remote_branch(target_repo, branch, git_runner=git_runner):
+                push = _git_push_with_proxy_fallback(
+                    target_repo, ["push", "-u", "--force-with-lease", "origin", branch], git_runner=git_runner,
+                )
     else:
         push = _amend_and_push_existing(target_repo, branch, git_runner)
     if push.returncode != 0:

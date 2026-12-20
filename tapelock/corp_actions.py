@@ -10,6 +10,10 @@ from typing import List, Tuple, Union
 from tapelock.models import Lot, PortfolioState, PositionState
 from tapelock.rules import normalize_date_str, q2, q4, to_decimal
 
+# 财税〔2015〕101号: 个人股东取得上市公司送股（红股）时，按股票面值（1.00 元/股）计算
+# 股息红利所得，因此红股的面值计入未来卖出时补扣个人所得税的税基。
+PAR_VALUE_PER_BONUS_SHARE = Decimal("1.00")
+
 
 @dataclass(frozen=True)
 class CorporateAction:
@@ -90,17 +94,37 @@ def holding_calendar_days(buy_date: str, sell_date: str) -> int:
 def _rebase_lot(
     lot: Lot, action: CorporateAction, denom: Decimal, share_expansion: Decimal
 ) -> Tuple[List[Lot], Decimal]:
-    """Rebase a single pre-ex-date lot and emit optional exchange-locked bonus lot."""
+    """Rebase a single pre-ex-date lot and emit optional exchange-locked bonus lot.
+
+    Dividend-tax base handling (财税〔2015〕101号):
+      * cash dividend received on the pre-ex-date shares, plus
+      * the 1.00 RMB par value of the bonus shares (红股) issued on the split.
+    The combined base is allocated pro-rata across the original lot and the newly issued
+    bonus/transfer lot(s) so the deferred withholding follows whichever lot is actually sold
+    (selling the bonus lot can no longer escape the dividend tax).
+    The returned value stays the *cash* dividend actually credited to the account.
+    """
     lot_cash_div = q2(action.cash_div_per_share * Decimal(lot.qty))
     rebased_cost = q4(max(Decimal("0.0000"), (lot.cost_price - action.cash_div_per_share) / denom))
     bonus_qty = int((Decimal(lot.qty) * share_expansion).to_integral_value(rounding=ROUND_DOWN))
+    taxable_bonus_qty = int(
+        (Decimal(lot.qty) * action.bonus_shares_per_share).to_integral_value(rounding=ROUND_DOWN)
+    )
+    par_base = q2(PAR_VALUE_PER_BONUS_SHARE * Decimal(max(0, taxable_bonus_qty)))
+    total_tax_base = q2(lot_cash_div + par_base)
+    total_qty = lot.qty + bonus_qty
+    orig_tax_base = (
+        q2(total_tax_base * Decimal(lot.qty) / Decimal(total_qty)) if total_qty > 0 else Decimal("0.00")
+    )
+    bonus_tax_base = q2(total_tax_base - orig_tax_base)
     out_lots = [
         Lot(
             qty=lot.qty,
             cost_price=rebased_cost,
             buy_date=lot.buy_date,
             unlock_after_date=lot.unlock_after_date,
-            pending_cash_div=q2(lot.pending_cash_div + lot_cash_div),
+            pending_cash_div=q2(lot.pending_cash_div + orig_tax_base),
+            entry_fee=q4(lot.entry_fee),
         )
     ]
     if bonus_qty > 0:
@@ -112,9 +136,12 @@ def _rebase_lot(
                 cost_price=rebased_cost,
                 buy_date=lot.buy_date,
                 unlock_after_date=bonus_unlock,
-                pending_cash_div=Decimal("0.00"),
+                pending_cash_div=bonus_tax_base,
             )
         )
+    elif bonus_tax_base > Decimal("0.00"):
+        # Fractional bonus shares rounded down to zero still belong to the original lot's base.
+        out_lots[0].pending_cash_div = q2(out_lots[0].pending_cash_div + bonus_tax_base)
     return out_lots, lot_cash_div
 
 

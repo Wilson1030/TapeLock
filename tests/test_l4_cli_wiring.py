@@ -72,6 +72,9 @@ def test_cli_backtest_dispatch_and_exit_codes(
         "end_date": "2025-12-31",
         "max_symbols": 60,
         "output_dir": tmp_path / "out",
+        # Wave 4 added --track / --ledger-db to the backtest subcommand.
+        "track": "A",
+        "ledger_db": cli.DEFAULT_LEDGER_DB,
     }
 
     rc_fail = cli.main([
@@ -119,6 +122,7 @@ def test_cli_judge_dispatch(
         "track": "B",
         "register_challenger": False,
         "max_symbols": 80,
+        "ledger_db": cli.DEFAULT_LEDGER_DB,
     }
 
 
@@ -160,6 +164,7 @@ def test_cli_evolve_dispatch(
         "track": "A",
         "max_symbols": 100,
         "promote": True,
+        "ledger_db": cli.DEFAULT_LEDGER_DB,
     }
 
 

@@ -27,24 +27,38 @@ from tapelock.judge import TrialLedger, _daily_log_growth_uplift, _simultaneous_
 from tapelock.lake import DEFAULT_LAKE_DIR, LakeManager
 from tapelock.models import PortfolioState
 from tapelock.publish import DEFAULT_BRANCH, DEFAULT_REMOTE_URL, DEFAULT_REPO_DIR, publish_to_github_pages
-from tapelock.rules import REGISTRATION_IPO_EFFECTIVE_DATE, normalize_date_str, normalize_main_board_symbol, q2  # CHANGED
+from tapelock.rules import (  # CHANGED
+    CN_MARKET_HOLIDAYS,
+    REGISTRATION_IPO_EFFECTIVE_DATE,
+    normalize_date_str,
+    normalize_main_board_symbol,
+    q2,
+)
+_CN_MARKET_HOLIDAYS = CN_MARKET_HOLIDAYS  # back-compat alias
 from tapelock.sandbox import TRACK_B_DEFAULT_CAPITAL
 from tapelock.shadow import (
     DEFAULT_TRACK_A_CAPITAL,
+    PROVENANCE_KIND_EOD_CLOSE,
+    PROVENANCE_KIND_ORDER_1440,
     ShadowLedger,
     ShadowOrderSpec,
     archive_1440_snapshot,
     fetch_tencent_batch_quotes,
+    is_eod_close_quote,
     load_1440_snapshot,
     load_1440_snapshot_provenance,
 )
 
 BJT = timezone(timedelta(hours=8))
 logger = logging.getLogger(__name__)
+# Paired dev-vs-baseline shadow sessions required before an EOD promotion screen is meaningful.
+MIN_EOD_PAIRED_SESSIONS = 5
 
 ALL_STEPS: Tuple[str, ...] = (
+    "premarket_health_0810",
     "warmup_0800",
     "premarket_0845",
+    "auction_0926",
     "open_0930",
     "open_refresh_0935",
     "midday_1131",
@@ -61,6 +75,7 @@ ALL_STEPS: Tuple[str, ...] = (
 _TRADING_WINDOWS: Tuple[Tuple[str, str, Optional[str]], ...] = (
     ("warmup_0800", "08:00:00", "11:30:00"),
     ("premarket_0845", "08:45:00", "11:30:00"),
+    ("auction_0926", "09:25:30", "09:29:30"),
     ("open_0930", "09:30:05", "09:35:00"),
     ("open_refresh_0935", "09:35:00", "11:30:00"),
     ("midday_1131", "11:31:00", "12:55:00"),
@@ -103,26 +118,6 @@ def _atomic_write_text(path: Path, content: str) -> Path:
     return target
 
 
-_CN_MARKET_HOLIDAYS: frozenset[str] = frozenset({
-    # 2024
-    "2024-01-01", "2024-02-09", "2024-02-12", "2024-02-13", "2024-02-14", "2024-02-15", "2024-02-16",
-    "2024-04-04", "2024-04-05", "2024-05-01", "2024-05-02", "2024-05-03",
-    "2024-06-10", "2024-09-16", "2024-09-17",
-    "2024-10-01", "2024-10-02", "2024-10-03", "2024-10-04", "2024-10-07",
-    # 2025
-    "2025-01-01", "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31", "2025-02-03", "2025-02-04",
-    "2025-04-04", "2025-05-01", "2025-05-02", "2025-05-05", "2025-06-02",
-    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08",
-    # 2026
-    "2026-01-01", "2026-01-02",
-    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
-    "2026-04-06", "2026-05-01", "2026-05-04", "2026-05-05", "2026-06-19", "2026-09-25",
-    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
-    # 2027
-    "2027-01-01", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
-    "2027-04-05", "2027-05-03", "2027-05-04", "2027-05-05", "2027-06-09", "2027-09-15",
-    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
-})
 
 
 def _read_dim_calendar_row(con: duckdb.DuckDBPyConnection, src: str, dt: str) -> Optional[Any]:
@@ -248,6 +243,8 @@ class SchedulerConfig:
     eod_candidates_provider: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None
     sleep_fn: Callable[[float], None] = time.sleep
     postclose_lake_enabled: bool = True  # CHANGED
+    # Wave 7B: free LHB / margin network feeds (opt-in so offline tests stay deterministic).
+    intel_market_extras: bool = False
 
 
 def default_plan_provider(lake_dir: Path, shadow_db: Path) -> Callable[[str], Optional[Mapping[str, Any]]]:
@@ -377,6 +374,101 @@ class DailyScheduler:
             return dict(self.cfg.quote_fetcher(symbols))
         return fetch_tencent_batch_quotes(symbols)
 
+    def _fetch_eod_close_quotes(self, trade_date: str, symbols: Sequence[str]) -> Dict[str, Any]:
+        """Fetch official closing-auction prints (>=14:57) for EOD settlement."""
+        if not symbols:
+            return {}
+        try:
+            quotes = self._fetch_quotes(symbols)
+        except Exception as exc:  # pragma: no cover - network failures must fall back gracefully
+            logger.warning("EOD close quote fetch failed for %s: %s", trade_date, exc)
+            return {}
+        return {
+            sym: q for sym, q in quotes.items()
+            if is_eod_close_quote(q, trade_date)
+        }
+
+    def _pending_order_symbols(self, trade_date: str) -> List[str]:
+        if not self.cfg.shadow_db.exists():
+            return []
+        dt = normalize_date_str(trade_date)
+        syms: List[str] = []
+        try:
+            ledger = ShadowLedger(self.cfg.shadow_db)
+            with closing(ledger._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT symbol FROM shadow_orders WHERE trade_date = ? AND status IN ('PENDING', 'WAIT')",
+                    (dt,),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        for r in rows:
+            self._append_valid_symbol(syms, str(r["symbol"]))
+        return syms
+
+    def _order_spec_symbols(
+        self, orders_by_arm: Optional[Mapping[Tuple[str, str], Sequence[ShadowOrderSpec]]]
+    ) -> List[str]:
+        syms: List[str] = []
+        for specs in (orders_by_arm or {}).values():
+            for spec in specs or ():
+                raw = spec.get("symbol") if isinstance(spec, Mapping) else getattr(spec, "symbol", None)
+                if raw:
+                    self._append_valid_symbol(syms, str(raw))
+        return syms
+
+    @staticmethod
+    def _plan_target_symbols(plan: Optional[Mapping[str, Any]]) -> List[str]:
+        """Canonical symbols named by a generated plan's target weights."""
+        if not isinstance(plan, Mapping):
+            return []
+        raw = plan.get("target_weights")
+        if not isinstance(raw, Mapping):
+            raw = plan
+        syms: List[str] = []
+        for key, weight in raw.items():
+            try:
+                if isinstance(weight, (int, float)) and not isinstance(weight, bool) and float(weight) <= 0.0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            try:
+                canon = normalize_main_board_symbol(str(key))
+            except ValueError:
+                continue
+            if canon not in syms:
+                syms.append(canon)
+        return syms
+
+    @staticmethod
+    def _missing_symbols(quotes: Mapping[str, Any], symbols: Sequence[str]) -> List[str]:
+        missing: List[str] = []
+        for raw in symbols or ():
+            sym = str(raw)
+            if sym and sym not in quotes and sym not in missing:
+                missing.append(sym)
+        return missing
+
+    def _merge_missing_quotes(self, quotes: Mapping[str, Any], symbols: Sequence[str]) -> Dict[str, Any]:
+        """Fetch/merge quotes for symbols absent from `quotes` (new plan targets, fresh orders).
+
+        Tracked symbols only cover the watchlist and existing holdings; a newly generated plan or
+        orders_by_arm can name a target that was never held, which used to settle as
+        MISSING_QUOTE. Missing symbols are fetched here and merged without overriding live quotes.
+        """
+        merged: Dict[str, Any] = dict(quotes or {})
+        missing = self._missing_symbols(merged, symbols)
+        if not missing:
+            return merged
+        try:
+            extra = self._fetch_quotes(missing)
+        except Exception as exc:  # pragma: no cover - network failure falls back to existing map
+            logger.warning("Supplemental quote fetch failed for %s: %s", ",".join(missing), exc)
+            return merged
+        for sym, quote in (extra or {}).items():
+            merged.setdefault(sym, quote)
+        return merged
+
     @staticmethod
     def _load_one_track_portfolio(
         ledger: ShadowLedger, arms: set[Tuple[str, str]], track: str, default_cap: Decimal
@@ -501,7 +593,8 @@ class DailyScheduler:
 
     def _collect_intel(self, trade_date: str):
         use_cninfo = self.cfg.cninfo_fetcher is not None or self.cfg.cctv_fetcher is None
-        return IntelStore(self.cfg.shadow_db).collect_all(
+        store = IntelStore(self.cfg.shadow_db)
+        res = store.collect_all(
             trade_date,
             shadow_db=self.cfg.shadow_db if use_cninfo else None,
             lake_dir=self.cfg.lake_dir if use_cninfo else None,
@@ -510,7 +603,20 @@ class DailyScheduler:
             indices_fetcher=self.cfg.indices_fetcher,
             breadth_fetcher=self.cfg.breadth_fetcher,
             cninfo_fetcher=self.cfg.cninfo_fetcher,
+            extras=bool(self.cfg.intel_market_extras and not self.cfg.dry_run),
         )
+        self._collect_market_structure(store, trade_date)
+        return res
+
+    def _collect_market_structure(self, store: "IntelStore", trade_date: str) -> Optional[Dict[str, Any]]:
+        """Compute + persist the 4-dim regime compass and sector strength from lake bars."""
+        if self.cfg.dry_run or not Path(self.cfg.lake_dir).exists():
+            return None
+        try:
+            return store.collect_market_structure(trade_date, self.cfg.lake_dir)
+        except Exception as exc:
+            logger.warning("Market structure collection failed for %s: %s", trade_date, exc)
+            return None
 
     @staticmethod
     def _extract_valid_quote(sym: str, quote: Any, default_dt: str) -> Optional[Tuple[str, str, str]]:
@@ -649,8 +755,56 @@ class DailyScheduler:
             "volatility_by_symbol": vol_map,
         }
 
+    def run_premarket_health_0810(self, trade_date: str) -> Dict[str, Any]:
+        """08:10 pre-market self-test probe: verify DBs, lake, paths, and scheduler dirs before open."""
+        checks: Dict[str, Any] = {}
+        ok = True
+        try:
+            shadow = ShadowLedger(self.cfg.shadow_db)
+            with closing(shadow._connect()) as conn:
+                conn.execute("SELECT 1").fetchone()
+            checks["shadow_db"] = True
+        except Exception as exc:
+            checks["shadow_db"] = f"ERROR:{exc}"
+            ok = False
+        try:
+            ledger = TrialLedger(self.cfg.ledger_db)
+            with closing(sqlite3.connect(str(ledger.db_path), timeout=5.0)) as conn:
+                conn.execute("SELECT 1").fetchone()
+            checks["ledger_db"] = True
+        except Exception as exc:
+            checks["ledger_db"] = f"ERROR:{exc}"
+            ok = False
+        checks["lake_dir"] = self._has_lake_data(self.cfg.lake_dir)
+        for key, path in (("output_dir", self.cfg.output_dir), ("snapshot_dir", self.cfg.snapshot_dir)):
+            try:
+                Path(path).mkdir(parents=True, exist_ok=True)
+                probe = Path(path) / ".health_probe"
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink(missing_ok=True)
+                checks[key] = True
+            except Exception as exc:
+                checks[key] = f"ERROR:{exc}"
+                ok = False
+        out = {
+            "step": "premarket_health_0810",
+            "trade_date": trade_date,
+            "healthy": bool(ok),
+            "checks": checks,
+            "dry_run": self.cfg.dry_run,
+        }
+        if not self.cfg.dry_run:
+            self._record_step_status(trade_date, "premarket_health_0810", "DONE" if ok else "FAILED", out)
+        return out
+
     def run_premarket_0845(self, trade_date: str) -> Dict[str, Any]:
         """08:45 pre-market preview: refresh CNINFO/CCTV/WSCN intelligence, write preview, rebuild/publish."""
+        corp_action_arms = 0  # CHANGED: idempotent ex-date corporate actions belong to premarket
+        if not self.cfg.dry_run and self.cfg.shadow_db.exists():
+            try:
+                corp_action_arms = ShadowLedger(self.cfg.shadow_db).apply_corp_actions_for_date(trade_date)
+            except Exception as exc:  # pragma: no cover - corporate action feed must never block premarket
+                logger.warning("premarket corp actions failed for %s: %s", trade_date, exc)
         events = self._load_overnight_events(trade_date)
         intel_counts: Dict[str, Any] = {}
         dash: Dict[str, Any] = {"dry_run": True}
@@ -673,22 +827,43 @@ class DailyScheduler:
             "sell_only_holdings": len(preview.sell_only_holdings),
             "preview_path": str(preview_path),
             "dashboard": dash,
+            "corp_action_arms_applied": corp_action_arms,  # CHANGED
             "dry_run": self.cfg.dry_run,
             **intel_counts,
         }
         self._record_step_status(trade_date, "premarket_0845", "DONE", out)
         return out
 
+    def run_auction_0926(self, trade_date: str) -> Dict[str, Any]:
+        """09:26 opening auction snapshot: capture auction prices/gaps/volume into intel tables."""
+        dt = normalize_date_str(trade_date)
+        quotes = self._fetch_quotes(self._collect_tracked_symbols())
+        captured_ts = self._now().isoformat(timespec="seconds")
+        out: Dict[str, Any] = {"step": "auction_0926", "trade_date": dt, "quotes_count": len(quotes),
+                               "captured_at": captured_ts, "stats": {}, "dry_run": self.cfg.dry_run}
+        if not self.cfg.dry_run and quotes:
+            try:
+                res = IntelStore(self.cfg.shadow_db).record_auction_snapshot(dt, quotes, captured_at=captured_ts)
+                stats = res.get("stats")
+                out["stats"] = dict(stats) if isinstance(stats, dict) else {}
+            except Exception as exc:
+                logger.warning("Auction 0926 snapshot persist failed for %s: %s", dt, exc)
+        self._record_step_status(dt, "auction_0926", "DONE", out)
+        return out
+
     def run_action_1440(self, trade_date: str) -> Dict[str, Any]:
         """14:40 action card: fetch live Tencent qt.gtimg.cn snapshot, build Track A + B card, rebuild/publish."""
         quotes = self._fetch_quotes(self._collect_tracked_symbols())
+        pf_a, pf_b = self._load_track_portfolios()
+        plan_fn = self.cfg.plan_provider or default_plan_provider(self.cfg.lake_dir, self.cfg.shadow_db)
+        plan = plan_fn(trade_date)
+        # Newly generated plans can target symbols that are not held yet and therefore were not in
+        # the tracked-symbol fetch above; fetch them before archiving and building the card.
+        quotes = self._merge_missing_quotes(quotes, self._plan_target_symbols(plan))
         captured_ts = self._now().isoformat(timespec="seconds")
         snap_path: Optional[Path] = None
         if not self.cfg.dry_run and quotes:
             snap_path = archive_1440_snapshot(quotes, trade_date, self.cfg.snapshot_dir, captured_at_bjt=captured_ts)
-        pf_a, pf_b = self._load_track_portfolios()
-        plan_fn = self.cfg.plan_provider or default_plan_provider(self.cfg.lake_dir, self.cfg.shadow_db)
-        plan = plan_fn(trade_date)
         card: ActionCard = build_1440_action_card(
             trade_date, quotes, pf_a, pf_b, plan, ledger_db=self.cfg.ledger_db, shadow_db=self.cfg.shadow_db,
         )
@@ -712,6 +887,33 @@ class DailyScheduler:
         self._record_step_status(trade_date, "action_1440", "DONE", out)
         return out
 
+    @staticmethod
+    def _active_guardrail_candidate_id(ledger: ShadowLedger, track: str, ledger_db: Optional[Path] = None) -> str:
+        """Resolve the real incumbent candidate id for breach receipts (fallback: incumbent)."""
+        if ledger_db is None:
+            return "incumbent"
+        try:
+            state = TrialLedger(ledger_db).get_incumbent_state(track)
+            cand = str((state or {}).get("candidate_id") or "").strip()
+            if cand:
+                return cand
+        except Exception:
+            pass
+        return "incumbent"
+
+    @staticmethod
+    def _guardrail_look_count(ledger: ShadowLedger, track: str) -> int:
+        """Number of settled sessions observed so far (the e-process look count ``d``)."""
+        try:
+            with closing(ledger._connect()) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT trade_date) FROM shadow_daily_nav WHERE track = ? AND arm_id = 'incumbent'",
+                    (track,),
+                ).fetchone()
+            return max(1, int(row[0] or 1)) if row is not None else 1
+        except Exception:
+            return 1
+
     def _run_lake_daily(self, trade_date: str) -> Dict[str, Any]:
         if self.cfg.lake_updater is not None:
             res = self.cfg.lake_updater(trade_date)
@@ -722,34 +924,52 @@ class DailyScheduler:
         stats = LakeManager(lake_dir=self.cfg.lake_dir).update_daily(end_date=trade_date)
         return stats.__dict__
 
+    def _resolve_settlement_quotes(
+        self, trade_date: str, symbols: Sequence[str],
+    ) -> Tuple[Mapping[str, Any], str, str, Optional[Path]]:
+        """Pick official EOD closes for settlement, falling back to the 14:40 provenance snapshot."""
+        eod_quotes = self._fetch_eod_close_quotes(trade_date, symbols)
+        if eod_quotes:
+            return eod_quotes, PROVENANCE_KIND_EOD_CLOSE, self._now().isoformat(timespec="seconds"), self.cfg.snapshot_dir
+        snap_file = self.cfg.snapshot_dir / f"{trade_date}.json"
+        has_snap = snap_file.exists()
+        quotes = load_1440_snapshot(trade_date, self.cfg.snapshot_dir) if has_snap else self._fetch_quotes(symbols)
+        captured = (load_1440_snapshot_provenance(trade_date, self.cfg.snapshot_dir) if has_snap else None)
+        captured_ts = captured or self._now().isoformat(timespec="seconds")
+        return quotes, PROVENANCE_KIND_ORDER_1440, captured_ts, (self.cfg.snapshot_dir if quotes else None)
+
     def run_postclose_1530(self, trade_date: str) -> Dict[str, Any]:
-        """15:30 post-close: settle ShadowLedger, LakeManager.update_daily(), postmortem, dashboard publish."""
+        """15:30 post-close: settle ShadowLedger on official EOD closes, update lake, postmortem, publish."""
         if self.cfg.dry_run:
             return {"step": "postclose_1530", "trade_date": trade_date, "dry_run": True, "lake_status": "skipped_dry_run"}
-        snap_file = self.cfg.snapshot_dir / f"{trade_date}.json"
-        quotes: Mapping[str, Any] = (
-            load_1440_snapshot(trade_date, self.cfg.snapshot_dir)
-            if snap_file.exists()
-            else self._fetch_quotes(self._collect_tracked_symbols())
-        )
-        captured_ts = (
-            load_1440_snapshot_provenance(trade_date, self.cfg.snapshot_dir)
-            if snap_file.exists()
-            else None
-        ) or self._now().isoformat(timespec="seconds")
-        ledger = ShadowLedger(self.cfg.shadow_db)
-        if not ledger.list_arms():
-            ledger.init_arena(challenger_ids=("challenger",), started_date=trade_date)
+        ledger = ShadowLedger(self.cfg.shadow_db, lake_dir=self.cfg.lake_dir)
+        ledger.ensure_core_arms(started_date=trade_date)
         orders_fn = self.cfg.orders_provider or default_orders_provider(self.cfg.lake_dir, self.cfg.shadow_db)
         orders_by_arm = orders_fn(trade_date)
+        symbols = list(dict.fromkeys([
+            *self._collect_tracked_symbols(),
+            *self._pending_order_symbols(trade_date),
+            *self._order_spec_symbols(orders_by_arm),
+        ]))
+        quotes, provenance_kind, captured_ts, snap_dir = self._resolve_settlement_quotes(trade_date, symbols)
+        # Settle with a complete quote map: any orders_by_arm / pending-order symbol missing from
+        # the EOD or 14:40 snapshot set is fetched and merged before matching.
+        quotes = self._merge_missing_quotes(quotes, symbols)
         settle_summary = ledger.run_shadow_session(
             trade_date, quotes, orders_by_arm,
-            snapshot_dir=self.cfg.snapshot_dir if quotes else None,
+            snapshot_dir=snap_dir,
             captured_at_bjt=captured_ts,
+            provenance_kind=provenance_kind,
         )
         lake_info = self._run_lake_daily(trade_date) if self.cfg.postclose_lake_enabled else {"status": "deferred"}  # CHANGED
         guardrails = {
-            tr: ledger.evaluate_incumbent_guardrail(tr, ledger_db=self.cfg.ledger_db)
+            tr: ledger.evaluate_incumbent_guardrail(
+                tr, ledger_db=self.cfg.ledger_db,
+                # Pass the real active candidate and sequential-look count instead of the
+                # placeholder defaults, so breach receipts reference the actual candidate.
+                candidate_id=self._active_guardrail_candidate_id(ledger, tr, self.cfg.ledger_db),
+                d=self._guardrail_look_count(ledger, tr),
+            )
             for tr in ("A", "B")
         }
         postmortem = build_daily_postmortem_summary(self.cfg.shadow_db, trade_date, persist=True)
@@ -760,6 +980,7 @@ class DailyScheduler:
             "fills_count": settle_summary.fills_count,
             "rejects_count": settle_summary.rejects_count,
             "arms_settled": len(settle_summary.nav_by_track_arm),
+            "settlement_provenance": provenance_kind,
             "lake": lake_info,
             "guardrails": guardrails,
             "postmortem": {"review_key": postmortem["review_key"], "summary": postmortem["summary"]},
@@ -815,24 +1036,33 @@ class DailyScheduler:
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
-    @staticmethod
-    def _screen_paired_uplift_lcb(cand: Mapping[str, Any], seed: int = 42) -> Tuple[bool, float]:
-        if "dev_uplift_lcb" in cand and cand["dev_uplift_lcb"] is not None:
-            val = float(cand["dev_uplift_lcb"])
-            return val > 0.0, val
-        strat_r = cand.get("dev_returns")
-        base_r = cand.get("baseline_returns")
+    @classmethod
+    def _paired_series(cls, cand: Mapping[str, Any]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], str]:
+        strat_r, base_r = cand.get("dev_returns"), cand.get("baseline_returns")
         if strat_r is None or base_r is None:
-            return False, 0.0
+            return None, None, "INSUFFICIENT_PAIRED_SESSIONS:0"
         s_arr = np.asarray(list(strat_r), dtype=np.float64)
         b_arr = np.asarray(list(base_r), dtype=np.float64)
-        if len(s_arr) == 0 or len(s_arr) != len(b_arr):
-            return False, 0.0
-        switch_cost = float(cand.get("switching_cost_daily", 0.0))
-        uplift = _daily_log_growth_uplift(s_arr, b_arr) - switch_cost
-        lcb_vec, _, _ = _simultaneous_block_bootstrap_lcb(uplift[:, None], alpha=0.05, seed=seed)
-        lcb_val = float(lcb_vec[0])
-        return lcb_val > 0.0, lcb_val
+        if len(s_arr) == 0 or len(b_arr) == 0 or len(s_arr) != len(b_arr):
+            return None, None, f"INSUFFICIENT_PAIRED_SESSIONS:{min(len(s_arr), len(b_arr))}"
+        if len(s_arr) < MIN_EOD_PAIRED_SESSIONS:
+            return None, None, f"INSUFFICIENT_PAIRED_SESSIONS:{len(s_arr)}"
+        return s_arr, b_arr, ""
+
+    @classmethod
+    def _screen_paired_uplift_lcb(cls, cand: Mapping[str, Any], seed: int = 42) -> Tuple[bool, Optional[float], str]:
+        """Return (ok, lcb, reason); missing paired baseline data is never a real 0.000000 LCB."""
+        if cand.get("dev_uplift_lcb") is not None:
+            val = float(cand["dev_uplift_lcb"])
+            return (True, val, "OK") if val > 0.0 else (False, val, f"DEV_PAIRED_LCB_NOT_POSITIVE:{val:.6f}")
+        s_arr, b_arr, missing_reason = cls._paired_series(cand)
+        if missing_reason:
+            return False, None, missing_reason
+        uplift = _daily_log_growth_uplift(s_arr, b_arr) - float(cand.get("switching_cost_daily", 0.0))
+        lcb_val = float(_simultaneous_block_bootstrap_lcb(uplift[:, None], alpha=0.05, seed=seed)[0][0])
+        if lcb_val > 0.0:
+            return True, lcb_val, "OK"
+        return False, lcb_val, f"DEV_PAIRED_LCB_NOT_POSITIVE:{lcb_val:.6f}"
 
     def request_l3_trial(
         self,
@@ -851,7 +1081,7 @@ class DailyScheduler:
         tr = str(track or "A").strip().upper()
         ledger = TrialLedger(self.cfg.ledger_db)
         has_active_inc = ledger.has_any_active_incumbent()
-        lcb_ok, lcb_val = self._screen_paired_uplift_lcb(
+        lcb_ok, lcb_val, reason = self._screen_paired_uplift_lcb(
             {
                 "dev_uplift_lcb": dev_uplift_lcb,
                 "dev_returns": dev_returns,
@@ -861,7 +1091,7 @@ class DailyScheduler:
         )
         if not lcb_ok:
             return {
-                "reserved": False, "queued": False, "reason": f"DEV_PAIRED_LCB_NOT_POSITIVE:{lcb_val:.6f}",
+                "reserved": False, "queued": False, "reason": reason,
                 "dev_uplift_lcb": lcb_val, "track": tr, "bot_id": bot_id,
             }
         res = ledger.reserve_weekly_trial(
@@ -886,7 +1116,9 @@ class DailyScheduler:
         paired = conn.execute(
             "SELECT c.daily_return AS r_cand, p.daily_return AS r_base FROM shadow_daily_nav c "
             "JOIN shadow_daily_nav p ON p.trade_date = c.trade_date AND p.track = c.track AND p.arm_id = 'passive_null' "
-            "WHERE c.track = ? AND c.arm_id = ? AND c.trade_date <= ? ORDER BY c.trade_date ASC",
+            "WHERE c.track = ? AND c.arm_id = ? AND c.trade_date <= ? "
+            "AND c.settle_quality = 'CLEAN' AND p.settle_quality = 'CLEAN' "
+            "ORDER BY c.trade_date ASC",
             (tr, aid, dt),
         ).fetchall()
         ver, md = pb_map.get((tr, aid), (1, f"{tr}:{aid}:default"))
@@ -976,6 +1208,8 @@ class DailyScheduler:
                 self.cfg.lake_dir,
                 self.cfg.shadow_db,
                 dt,
+                track="A",
+                tracks=("A", "B"),  # CHANGED: Track B now rides the same auto funnel
                 trial_ledger_db=self.cfg.ledger_db,
                 auto_judge=True,
             )
@@ -992,6 +1226,7 @@ class DailyScheduler:
     def _build_eod_out(self, dt: str, results: List[Dict[str, Any]], auto_funnel: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         funnel_err = self._has_funnel_error(auto_funnel)
         done_ok = (not funnel_err) and (bool(results) or auto_funnel is not None)
+        baseline_missing = self._all_candidates_missing_baseline(results)
         out: Dict[str, Any] = {
             "step": "eod_promotion_1830", "trade_date": dt, "lake_confirmed": True,
             "candidates_checked": len(results), "reserved_count": sum(int(bool(r.get("reserved"))) for r in results),
@@ -999,6 +1234,15 @@ class DailyScheduler:
             "results": results, "auto_funnel": auto_funnel, "budget": self._eod_track_budget(dt),
             "done": done_ok, "dry_run": False,
         }
+        if done_ok and baseline_missing:
+            # Every candidate failed only because paired baseline sessions are absent:
+            # surface an explicit degraded step instead of recording the step as DONE.
+            out["done"] = False
+            out["degraded"] = True
+            out["reason"] = "DEGRADED_MISSING_BASELINE_DATA"
+            out["warning"] = "paired baseline (passive_null) NAV sessions missing for every candidate"
+            self._record_step_status(dt, "eod_promotion_1830", "DEGRADED", out)
+            return out
         if done_ok:
             self._record_step_status(dt, "eod_promotion_1830", "DONE", out)
         elif funnel_err:
@@ -1007,6 +1251,12 @@ class DailyScheduler:
         else:
             out["reason"] = "NO_CANDIDATES_CHECKED"
         return out
+
+    @staticmethod
+    def _all_candidates_missing_baseline(results: Sequence[Mapping[str, Any]]) -> bool:
+        return bool(results) and all(
+            str(r.get("reason") or "").startswith("INSUFFICIENT_PAIRED_SESSIONS") for r in results
+        )
 
     def run_eod_promotion_check(
         self,
@@ -1124,7 +1374,9 @@ class DailyScheduler:
             return {"step": step_name, "trade_date": dt, "skipped_already_done": True}
 
         custom_handlers: Dict[str, Callable[[str], Dict[str, Any]]] = {
+            "premarket_health_0810": self.run_premarket_health_0810,
             "premarket_0845": self.run_premarket_0845,
+            "auction_0926": self.run_auction_0926,
             "action_1440": self.run_action_1440,
             "postclose_1530": self.run_postclose_1530,
             "eod_promotion_1830": self.run_eod_promotion_check,
@@ -1163,7 +1415,7 @@ class DailyScheduler:
         executed: List[Dict[str, Any]] = []
         if hhmmss >= "11:30:00" and self._get_step_status(dt, "weekend_midday_1130") != "DONE":
             executed.append(self.run_step("weekend_midday_1130", trade_date=dt))
-        if now.weekday() >= 5 and hhmmss >= "10:00:00" and self._get_step_status(dt, "weekend_review") != "DONE":
+        if now.weekday() == 5 and hhmmss >= "10:00:00" and self._get_step_status(dt, "weekend_review") != "DONE":
             executed.append(self.run_step("weekend_review", trade_date=dt))
         return executed
 

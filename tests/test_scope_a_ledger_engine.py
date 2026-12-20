@@ -61,23 +61,8 @@ def test_split_brain_postclose_and_migrate_consistent(tmp_path: Path) -> None:
     rep1 = migrate_ashare_sim(src_db, tgt_db)
     assert rep1.bots_migrated == 1
 
-    # Seed TapeLock-native arms alongside migrated_bot A1 and run postclose shadow session.
-    ledger = ShadowLedger(tgt_db)
-    ledger.init_arena(challenger_ids=("challenger",), started_date="2026-12-02")
-    snap_dir = tmp_path / "snaps"
-    summary = ledger.run_shadow_session(
-        "2026-12-02",
-        {"sh.600030": {"open": 10.2, "price": 10.5, "close": 10.5, "prev_close": 10.0, "trade_date": "2026-12-02"}},
-        snapshot_dir=snap_dir,
-        captured_at_bjt="2026-12-02T14:42:00+08:00",
-    )
-    assert ("A", "A1") not in summary.nav_by_track_arm
-
-    # Re-running shadow session is idempotent even with mirrored migrated_bot present.
-    summary2 = ledger.run_shadow_session("2026-12-02", {})
-    assert ("A", "A1") not in summary2.nav_by_track_arm
-
-    # Now advance ashare_sim on 2026-12-02 and re-run migrate: cash, positions, orders, trades, nav all sync.
+    # While A1 has no local TapeLock execution/settlement it is still the legacy mirror, so
+    # advancing ashare_sim re-imports cash, positions, orders, trades, and nav.
     with closing(sqlite3.connect(src_db)) as conn, conn:
         conn.execute("UPDATE bots SET cash_balance = 84000.0 WHERE bot_id = 'A1'")
         conn.execute("UPDATE positions SET total_qty = 1500, sellable_qty = 1000 WHERE bot_id = 'A1' AND symbol = '600030'")
@@ -95,6 +80,34 @@ def test_split_brain_postclose_and_migrate_consistent(tmp_path: Path) -> None:
         qty = conn.execute("SELECT SUM(qty) FROM shadow_positions WHERE track='A' AND arm_id='A1'").fetchone()[0]
         assert float(cash) == pytest.approx(84000.0)
         assert int(qty) == 1500
+
+    # Seed TapeLock-native arms alongside migrated_bot A1 and run postclose shadow session:
+    # active migrated bots must settle daily instead of being skipped forever (no Catch-22).
+    ledger = ShadowLedger(tgt_db)
+    ledger.init_arena(challenger_ids=("challenger",), started_date="2026-12-02")
+    _assert_local_settlement_owns_migrated_bot(ledger, src_db, tgt_db, tmp_path / "snaps")
+
+
+def _assert_local_settlement_owns_migrated_bot(ledger: ShadowLedger, src_db: Path, tgt_db: Path, snap_dir: Path) -> None:
+    summary = ledger.run_shadow_session(
+        "2026-12-03",
+        {"sh.600030": {"open": 10.4, "price": 10.6, "close": 10.6, "prev_close": 10.5, "trade_date": "2026-12-03"}},
+        snapshot_dir=snap_dir,
+        captured_at_bjt="2026-12-03T14:42:00+08:00",
+    )
+    assert summary.nav_by_track_arm[("A", "A1")] == pytest.approx(84000.0 + 1500 * 10.6)
+
+    # Re-running the same shadow session is idempotent for every arm, migrated bots included.
+    summary2 = ledger.run_shadow_session("2026-12-03", {})
+    assert summary2.nav_by_track_arm[("A", "A1")] == pytest.approx(summary.nav_by_track_arm[("A", "A1")])
+
+    # Once TapeLock settles the book locally the legacy source can no longer clobber it.
+    with closing(sqlite3.connect(src_db)) as conn, conn:
+        conn.execute("UPDATE bots SET cash_balance = 100.0 WHERE bot_id = 'A1'")
+    migrate_ashare_sim(src_db, tgt_db)
+    with closing(sqlite3.connect(tgt_db)) as conn:
+        cash_after = conn.execute("SELECT cash_balance FROM shadow_arms WHERE track='A' AND arm_id='A1'").fetchone()[0]
+    assert float(cash_after) == pytest.approx(84000.0)
 
 
 def test_local_execution_gates_all_migrated_tables_and_missing_source_graceful(tmp_path: Path) -> None:

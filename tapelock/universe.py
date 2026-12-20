@@ -61,6 +61,27 @@ def _attach_pit_float_mcap(df: pd.DataFrame, financials_pit_df: Optional[pd.Data
     return merged.drop(columns=["_td_dt", "_pub_dt"]).sort_values(["code_str", "trade_date"]).reset_index(drop=True)
 
 
+def _trading_days_listed_series(df: pd.DataFrame) -> pd.Series:
+    """Count exchange sessions since `list_date` (fallback: observed-row cumcount)."""
+    observed_rows = df.groupby("code_str").cumcount() + 1
+    if "list_date" not in df.columns:
+        return observed_rows.astype("float64")
+    listed = pd.to_datetime(df["list_date"], errors="coerce")
+    traded = pd.to_datetime(df["trade_date"], errors="coerce")
+    usable = listed.notna() & traded.notna() & (traded >= listed)
+    if not bool(usable.any()):
+        return observed_rows.astype("float64")
+    out = observed_rows.astype("float64")
+    out.loc[usable] = (
+        np.busday_count(
+            listed[usable].values.astype("datetime64[D]"),
+            traded[usable].values.astype("datetime64[D]"),
+        )
+        + 1
+    ).astype("float64")
+    return out
+
+
 def prepare_pit_daily_panel(
     daily_df: pd.DataFrame,
     financials_pit_df: Optional[pd.DataFrame] = None,
@@ -76,7 +97,8 @@ def prepare_pit_daily_panel(
     df = df.sort_values(["code_str", "trade_date"]).reset_index(drop=True)
 
     if "trading_days_listed" not in df.columns:
-        df["trading_days_listed"] = df.groupby("code_str").cumcount() + 1
+        # K1: a window-relative cumcount() understates seasoned listings and overstates new IPOs.
+        df["trading_days_listed"] = _trading_days_listed_series(df)
 
     if "median_amount_20d" not in df.columns:
         amt = pd.to_numeric(df["amount"], errors="coerce")
@@ -87,43 +109,42 @@ def prepare_pit_daily_panel(
     return _attach_pit_float_mcap(df, financials_pit_df)
 
 
-def _check_float_band(
-    row: pd.Series, free_float_band: Optional[Tuple[float, float]], enforce_float_band: bool
-) -> bool:
-    if free_float_band is None or not enforce_float_band:
-        return True
-    fm = pd.to_numeric(row.get("float_mcap"), errors="coerce")
-    return not pd.isna(fm) and float(free_float_band[0]) <= float(fm) <= float(free_float_band[1])
-
-
-def _check_buy_eligibility_row(
-    row: pd.Series,
+def _buy_eligibility_masks(
+    panel: pd.DataFrame,
     *,
     min_listed_days: int,
     min_raw_close: float,
     min_median_amount_20d: float,
     free_float_band: Optional[Tuple[float, float]],
     enforce_float_band: bool,
-) -> Tuple[bool, str]:
-    code = str(row.get("code_str", row.get("code", ""))).strip().lower()
-    close_val = pd.to_numeric(row.get("close"), errors="coerce")
-    listed_days = row.get("trading_days_listed")
-    med_amt = pd.to_numeric(row.get("median_amount_20d"), errors="coerce")
-    ts_val = row.get("tradestatus")
-
-    rules = (
-        (not is_main_board_stock(code), "NON_MAIN_BOARD"),
-        (int(row.get("is_st_clean") or 0) == 1, "ST_RISK_WARNING"),
-        (ts_val is None or pd.isna(ts_val) or int(ts_val) != 1, "SUSPENDED"),
-        (pd.isna(close_val) or float(close_val) < min_raw_close, "RAW_CLOSE_BELOW_MIN"),
-        (listed_days is None or pd.isna(listed_days) or int(listed_days) < min_listed_days, "LISTED_LT_60D"),
-        (pd.isna(med_amt) or float(med_amt) < min_median_amount_20d, "MEDIAN_AMOUNT_20D_LT_MIN"),
-        (not _check_float_band(row, free_float_band, enforce_float_band), "FREE_FLOAT_OUT_OF_BAND"),
+) -> List[Tuple[np.ndarray, str]]:
+    """Vectorised PIT buy-eligibility rules in the same precedence order as the row checker."""
+    code_str = panel["code_str"].astype(str).str.strip().str.lower()
+    close_val = pd.to_numeric(panel["close"], errors="coerce")
+    listed_days = pd.to_numeric(panel.get("trading_days_listed"), errors="coerce")
+    med_amt = pd.to_numeric(panel.get("median_amount_20d"), errors="coerce")
+    ts_val = (
+        pd.to_numeric(panel.get("tradestatus"), errors="coerce")
+        if "tradestatus" in panel.columns
+        # Fail-closed: a missing tradestatus column means we cannot prove the symbol traded,
+        # so every row is reported as SUSPENDED instead of raising AttributeError.
+        else pd.Series(float("nan"), index=panel.index, dtype="float64")
     )
-    for failed, reason in rules:
-        if failed:
-            return False, reason
-    return True, ""
+    st_val = pd.to_numeric(panel.get("is_st_clean", 0), errors="coerce").fillna(0.0)
+    main_board = code_str.map(is_main_board_stock).to_numpy(dtype=bool)
+    rules: List[Tuple[np.ndarray, str]] = [
+        (~main_board, "NON_MAIN_BOARD"),
+        (st_val.to_numpy(dtype=float) == 1.0, "ST_RISK_WARNING"),
+        (ts_val.isna().to_numpy() | (ts_val.to_numpy(dtype=float) != 1.0), "SUSPENDED"),
+        (close_val.isna().to_numpy() | (close_val.to_numpy(dtype=float) < float(min_raw_close)), "RAW_CLOSE_BELOW_MIN"),
+        (listed_days.isna().to_numpy() | (listed_days.to_numpy(dtype=float) < float(min_listed_days)), "LISTED_LT_60D"),
+        (med_amt.isna().to_numpy() | (med_amt.to_numpy(dtype=float) < float(min_median_amount_20d)), "MEDIAN_AMOUNT_20D_LT_MIN"),
+    ]
+    if free_float_band is not None and enforce_float_band:
+        fm = pd.to_numeric(panel.get("float_mcap"), errors="coerce").to_numpy(dtype=float)
+        out_of_band = ~np.isfinite(fm) | (fm < float(free_float_band[0])) | (fm > float(free_float_band[1]))
+        rules.append((out_of_band, "FREE_FLOAT_OUT_OF_BAND"))
+    return rules
 
 
 def filter_buy_universe(
@@ -148,19 +169,20 @@ def filter_buy_universe(
         return panel
 
     enforce_float = ("float_mcap" in panel.columns) if require_float_mcap is None else bool(require_float_mcap)
-    results = [
-        _check_buy_eligibility_row(
-            row,
-            min_listed_days=min_listed_days,
-            min_raw_close=min_raw_close,
-            min_median_amount_20d=min_median_amount_20d,
-            free_float_band=free_float_band,
-            enforce_float_band=enforce_float,
-        )
-        for _, row in panel.iterrows()
-    ]
-    panel["buy_eligible"] = [r[0] for r in results]
-    panel["exclusion_reason"] = [r[1] for r in results]
+    rules = _buy_eligibility_masks(
+        panel,
+        min_listed_days=min_listed_days,
+        min_raw_close=min_raw_close,
+        min_median_amount_20d=min_median_amount_20d,
+        free_float_band=free_float_band,
+        enforce_float_band=enforce_float,
+    )
+    n_rows = len(panel)
+    first_reason = np.full(n_rows, "", dtype=object)
+    for mask, reason in reversed(rules):
+        first_reason[mask] = reason
+    panel["exclusion_reason"] = first_reason
+    panel["buy_eligible"] = (first_reason == "")
     return panel.reset_index(drop=True)
 
 
@@ -187,7 +209,11 @@ def _filter_active_main_board(daily_df: pd.DataFrame) -> pd.DataFrame:
     df["trade_date"] = df["trade_date"].astype(str).map(normalize_date_str)
     df["close_num"] = pd.to_numeric(df["close"], errors="coerce")
     df["amount_num"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
-    df["tradestatus_num"] = pd.to_numeric(df["tradestatus"], errors="coerce").fillna(0)
+    df["tradestatus_num"] = (
+        pd.to_numeric(df["tradestatus"], errors="coerce").fillna(0)
+        if "tradestatus" in df.columns
+        else 0.0  # fail-closed: unknown trading status is never treated as tradable
+    )
     df["is_st_num"] = pd.to_numeric(df.get("is_st_clean", 0), errors="coerce").fillna(0)
 
     ref_src = df["ex_rights_ref_price"] if "ex_rights_ref_price" in df.columns else df.get("preclose")
@@ -263,6 +289,7 @@ def build_passive_null_weights(
     top_n: int = 20,
     cash_buffer_rate: float = DEFAULT_BUY_FEE_CASH_BUFFER,
     rebalance_every: int = 1,
+    financials_pit_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """Generate same-constraint Passive Null Benchmark target weights (0% tactical cash)."""
     if top_n <= 0:
@@ -270,7 +297,10 @@ def build_passive_null_weights(
     if not (0.0 <= cash_buffer_rate < 1.0):
         raise ValueError(f"cash_buffer_rate must be in [0, 1), got {cash_buffer_rate}")
 
-    uni = universe_df.copy() if "buy_eligible" in universe_df.columns else filter_buy_universe(universe_df)
+    uni = (
+        universe_df.copy() if "buy_eligible" in universe_df.columns
+        else filter_buy_universe(universe_df, financials_pit_df=financials_pit_df)
+    )
     if uni.empty:
         return pd.DataFrame(columns=["trade_date", "code", "weight"])
 
@@ -287,6 +317,36 @@ def build_passive_null_weights(
     return pd.DataFrame(rows, columns=["trade_date", "code", "weight"])
 
 
+def _weight_matrix_from_panel(
+    buy_eligible: np.ndarray,
+    median_amount_20d: np.ndarray,
+    codes: Sequence[str],
+    *,
+    top_n: int,
+    cash_buffer_rate: float,
+    rebalance_every: int,
+) -> np.ndarray:
+    """Passive-null (T, N) weights built from the panel's own PIT eligibility + liquidity."""
+    elig = np.asarray(buy_eligible, dtype=bool)
+    med = np.asarray(median_amount_20d, dtype=np.float64)
+    t_len, n_len = elig.shape
+    mat = np.zeros((t_len, n_len), dtype=np.float64)
+    investable = 1.0 - float(cash_buffer_rate)
+    step = max(1, int(rebalance_every))
+    last_row = np.zeros(n_len, dtype=np.float64)
+    for t in range(t_len):
+        if t % step == 0 or not np.any(last_row > 0.0):
+            row = np.zeros(n_len, dtype=np.float64)
+            cand = [j for j in range(n_len) if elig[t, j]]
+            cand.sort(key=lambda j: (-float(med[t, j] if np.isfinite(med[t, j]) else 0.0), str(codes[j])))
+            picked = cand[: max(1, int(top_n))]
+            if picked:
+                row[picked] = investable / float(len(picked))
+            last_row = row
+        mat[t] = last_row
+    return mat
+
+
 def build_passive_null_weight_matrix(
     universe_df: pd.DataFrame,
     trade_dates: Sequence[str],
@@ -295,10 +355,25 @@ def build_passive_null_weight_matrix(
     top_n: int = 20,
     cash_buffer_rate: float = DEFAULT_BUY_FEE_CASH_BUFFER,
     rebalance_every: int = 1,
+    financials_pit_df: Optional[pd.DataFrame] = None,
+    buy_eligible: Optional[np.ndarray] = None,
+    median_amount_20d: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Return (T, N) target weight matrix for the Passive Null Benchmark."""
+    """Return (T, N) target weight matrix for the Passive Null Benchmark.
+
+    When `buy_eligible`/`median_amount_20d` panel matrices are supplied the benchmark is
+    built from the exact same PIT eligibility constraints as the evaluated panel.
+    """
+    if buy_eligible is not None and median_amount_20d is not None:
+        if np.asarray(buy_eligible).shape[1] != len(codes):
+            raise ValueError("buy_eligible columns must match codes")
+        return _weight_matrix_from_panel(
+            buy_eligible, median_amount_20d, codes,
+            top_n=top_n, cash_buffer_rate=cash_buffer_rate, rebalance_every=rebalance_every,
+        )
     w_df = build_passive_null_weights(
-        universe_df, top_n=top_n, cash_buffer_rate=cash_buffer_rate, rebalance_every=rebalance_every
+        universe_df, top_n=top_n, cash_buffer_rate=cash_buffer_rate,
+        rebalance_every=rebalance_every, financials_pit_df=financials_pit_df,
     )
     mat = np.zeros((len(trade_dates), len(codes)), dtype=np.float64)
     if w_df.empty:

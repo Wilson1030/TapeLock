@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import threading
+import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -20,6 +22,7 @@ from urllib.parse import urljoin, urlsplit  # CHANGED
 
 from bs4 import BeautifulSoup  # CHANGED
 import duckdb
+import numpy as np
 import pandas as pd
 import requests
 
@@ -168,6 +171,57 @@ CREATE TABLE IF NOT EXISTS intel_source_status (
     attempted_at TEXT NOT NULL,
     PRIMARY KEY (source, trade_date)
 );
+
+CREATE TABLE IF NOT EXISTS intel_lhb_daily (
+    trade_date TEXT NOT NULL,
+    code TEXT NOT NULL,
+    stock_name TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    net_buy_amt REAL,
+    buy_amt REAL,
+    sell_amt REAL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (trade_date, code, reason)
+);
+CREATE INDEX IF NOT EXISTS idx_intel_lhb_dt ON intel_lhb_daily (trade_date DESC, net_buy_amt DESC);
+
+CREATE TABLE IF NOT EXISTS intel_margin_daily (
+    trade_date TEXT NOT NULL,
+    exchange TEXT NOT NULL,
+    margin_balance REAL,
+    margin_buy REAL,
+    short_balance REAL,
+    total_balance REAL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (trade_date, exchange)
+);
+
+CREATE TABLE IF NOT EXISTS intel_regime_daily (
+    trade_date TEXT PRIMARY KEY,
+    regime TEXT NOT NULL,
+    score REAL NOT NULL DEFAULT 0.0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS intel_sector_strength (
+    trade_date TEXT NOT NULL,
+    sector TEXT NOT NULL,
+    ret_5d REAL,
+    rank INTEGER,
+    limit_up_count INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (trade_date, sector)
+);
+
+CREATE TABLE IF NOT EXISTS intel_auction_snapshots (
+    trade_date TEXT PRIMARY KEY,
+    captured_at TEXT NOT NULL,
+    quotes_json TEXT NOT NULL DEFAULT '[]',
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
 """
 
 _CNINFO_EVENT_LABELS: Dict[str, str] = {
@@ -281,13 +335,18 @@ def ensure_intel_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(INTEL_SCHEMA_SQL)
 
 
+def _intel_ro_uri(resolved: Path) -> str:
+    """Plain read-only URI: a WAL-mode live DB must keep reading its WAL frames."""
+    return f"{resolved.as_uri()}?mode=ro"
+
+
 def _connect_ro(db_path: Optional[Path]) -> Optional[sqlite3.Connection]:
     if db_path is None:
         return None
     resolved = Path(db_path).resolve()
     if not resolved.exists():
         return None
-    uri = f"{resolved.as_uri()}?mode=ro"
+    uri = _intel_ro_uri(resolved)
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn
@@ -412,18 +471,33 @@ def compute_main_board_breadth(
     return {"trade_date": dt, "total": total, "advancers": adv, "decliners": dec, "flat": flat, "limit_up": lim_up, "limit_down": lim_dn}
 
 
+_AKSHARE_EXECUTOR: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_AKSHARE_EXECUTOR_LOCK = threading.Lock()
+
+
+def _akshare_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Single shared worker so a hung AkShare call can never fan out leaked threads."""
+    global _AKSHARE_EXECUTOR
+    with _AKSHARE_EXECUTOR_LOCK:
+        if _AKSHARE_EXECUTOR is None:
+            _AKSHARE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="akshare-breadth"
+            )
+        return _AKSHARE_EXECUTOR
+
+
 def _fetch_akshare_tx_rows(*, timeout: float = 8.0) -> List[Dict[str, Any]]:
     import akshare as ak  # type: ignore
 
     spot_tx = getattr(ak, "stock_zh_a_spot_tx", None)
     if spot_tx is None:
         return []
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    fut = pool.submit(spot_tx)
+    fut = _akshare_executor().submit(spot_tx)
     try:
         df = fut.result(timeout=max(0.1, float(timeout)))
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    except concurrent.futures.TimeoutError:
+        fut.cancel()
+        raise
     if df is None or df.empty:
         return []
     return [
@@ -473,13 +547,39 @@ def _parse_cctv_jsonp(raw_text: str) -> List[Dict[str, Any]]:
     return [row for it in items if (row := _extract_cctv_entry(it)) is not None]
 
 
-def _cctv_title_matches_date(title: str, dt: str) -> bool:  # CHANGED
-    date_pattern = r"(?<!\d)(\d{4})(?:-(\d{1,2})-(\d{1,2})|年\s*(\d{1,2})月\s*(\d{1,2})日|(\d{2})(\d{2}))(?!\d)"
-    for match in re.finditer(date_pattern, title):
-        year, month, day = (int(part) for part in match.groups() if part is not None)
-        if f"{year:04d}-{month:02d}-{day:02d}" != dt:
-            return False
-    return True
+# 播出日期 stamps only: an optional 新闻联播 edition marker followed by the machine-readable date
+# (YYYYMMDD / YYYY-MM-DD) CCTV puts at the head of an episode title. A bare Chinese-style
+# “2026年7月1日起实施…” is policy copy, not a broadcast stamp, so it only counts when an explicit
+# 新闻联播 marker precedes it.
+_CCTV_BROADCAST_PREFIX_RE = re.compile(
+    r"^\s*(?:\[视频\]\s*)?(?:"
+    r"(?:完整版\s*)?[《\[【]\s*新闻联播\s*[》\]】]\s*(?:[-:：·]\s*)?"
+    r"|(?:完整版\s+)?新闻联播\s+(?:[-:：·]\s*)?"
+    r")"
+)
+_CCTV_NUMERIC_DATE_RE = re.compile(
+    r"^\s*(?:(\d{4})-(\d{1,2})-(\d{1,2})|(\d{4})(\d{2})(\d{2}))(?!\d)"
+)
+_CCTV_CN_DATE_RE = re.compile(r"^\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+
+
+def _cctv_title_matches_date(title: str, dt: str) -> bool:  # CHANGED (Bug #17)
+    """Reject a CCTV item only when its *broadcast-date prefix* contradicts `dt`.
+
+    Policy headlines routinely mention other calendar dates (e.g. “2026年7月1日起实施…”); those
+    are news content, not the broadcast date, so scanning the whole headline for dates dropped
+    exactly the policy briefings we need. Only a leading 播出日期 stamp is authoritative.
+    """
+    text = str(title or "").strip()
+    marker = _CCTV_BROADCAST_PREFIX_RE.match(text)
+    rest = text[marker.end():] if marker is not None else text
+    match = _CCTV_NUMERIC_DATE_RE.match(rest)
+    if match is None and marker is not None:
+        match = _CCTV_CN_DATE_RE.match(rest)
+    if match is None:
+        return True
+    year, month, day = (int(part) for part in match.groups() if part is not None)
+    return f"{year:04d}-{month:02d}-{day:02d}" == normalize_date_str(dt)
 
 
 def _parse_cctv_xwlb_day_html(raw_html: str, dt: str) -> List[Dict[str, Any]]:
@@ -772,15 +872,44 @@ def _normalize_macro_flash(it: Mapping[str, Any], channel: str, dt: str) -> Opti
     }
 
 
+def _fetch_channel_flashes_checked(
+    fn: Callable[[str, float], Dict[str, Any]], channel: str, url: str, timeout: float
+) -> Tuple[List[Any], Optional[str]]:
+    """Return (items, error) so callers can distinguish "no news" from "channel outage"."""
+    try:
+        payload = fn(url, float(timeout)) or {}
+        return list((payload.get("data") or {}).get("items") or ()), None
+    except Exception as exc:
+        logger.warning("Macro flash fetch failed (%s): %s", channel, exc)
+        return [], f"{channel}:{exc}"
+
+
 def _fetch_channel_flashes(
     fn: Callable[[str, float], Dict[str, Any]], channel: str, url: str, timeout: float
 ) -> List[Any]:
-    try:
-        payload = fn(url, float(timeout)) or {}
-        return list((payload.get("data") or {}).get("items") or ())
-    except Exception as exc:
-        logger.warning("Macro flash fetch failed (%s): %s", channel, exc)
-        return []
+    return _fetch_channel_flashes_checked(fn, channel, url, timeout)[0]
+
+
+def _collect_channel_rows(
+    fn: Callable[[str, float], Dict[str, Any]], dt: str, timeout: float,
+) -> Tuple[List[Dict[str, Any]], List[str], int]:
+    """Pull both WSCN channels, de-duplicating titles; also return per-channel outages."""
+    rows: List[Dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    outages: List[str] = []
+    channels = (("a-stock", WSCN_A_STOCK_URL), ("global", WSCN_GLOBAL_URL))
+    for channel, url in channels:
+        items, err = _fetch_channel_flashes_checked(fn, channel, url, timeout)
+        if err is not None:
+            outages.append(err)
+        for it in items:
+            if not isinstance(it, Mapping):
+                continue
+            norm = _normalize_macro_flash(it, channel, dt)
+            if norm is not None and norm["title"] not in seen_titles:
+                seen_titles.add(norm["title"])
+                rows.append(norm)
+    return rows, outages, len(channels)
 
 
 def collect_macro_flashes(
@@ -789,8 +918,13 @@ def collect_macro_flashes(
     timeout: float = 8.0,
     limit: int = 20,
     fetcher: Optional[Callable[[str, float], Dict[str, Any]]] = None,
+    raise_on_total_outage: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Collect public A-share & global macro flashes (zero Eastmoney push2) with offline fallback."""
+    """Collect public A-share & global macro flashes (zero Eastmoney push2) with offline fallback.
+
+    ``raise_on_total_outage`` makes an all-channel failure raise instead of returning an empty
+    list, so pollers can back off (the WSCN 300s outage path was previously unreachable).
+    """
     dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
 
     def _http_json(url: str, req_timeout: float) -> Dict[str, Any]:
@@ -799,16 +933,12 @@ def collect_macro_flashes(
         return resp.json()
 
     fn = fetcher or _http_json
-    rows: List[Dict[str, Any]] = []
-    seen_titles: set[str] = set()
-    for channel, url in (("a-stock", WSCN_A_STOCK_URL), ("global", WSCN_GLOBAL_URL)):
-        for it in _fetch_channel_flashes(fn, channel, url, timeout):
-            if not isinstance(it, Mapping):
-                continue
-            norm = _normalize_macro_flash(it, channel, dt)
-            if norm is not None and norm["title"] not in seen_titles:
-                seen_titles.add(norm["title"])
-                rows.append(norm)
+    rows, outages, channel_count = _collect_channel_rows(fn, dt, timeout)
+    if raise_on_total_outage and len(outages) == channel_count and not rows:
+        raise RuntimeError("WSCN total outage: " + "; ".join(outages))
+    # Merge both channels on one timeline so a busy a-stock feed cannot push every global
+    # flash past the limit (previously channel order decided what survived the cut).
+    rows.sort(key=lambda r: str(r.get("published_at") or ""), reverse=True)
     return rows[: max(1, int(limit))]
 
 
@@ -823,6 +953,8 @@ class IntelCollectionResult:
     breadth_total: int
     offline_fallback: bool
     cninfo_announcements_count: int = 0
+    lhb_count: int = 0
+    margin_count: int = 0
 
 
 class IntelStore:
@@ -908,6 +1040,181 @@ class IntelStore:
         dt = normalize_date_str(trade_date)
         items, status, error = collect_cctv_briefing_with_status(dt, timeout=timeout, fetcher=fetcher)
         return self._store_cctv_attempt(dt, items, status, error)
+
+    @staticmethod
+    def _record_source_status(
+        conn: sqlite3.Connection, source: str, dt: str, status: str, count: int, error: str, now_ts: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO intel_source_status (source, trade_date, status, item_count, error, attempted_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source, trade_date) DO UPDATE SET
+                status = excluded.status, item_count = excluded.item_count,
+                error = excluded.error, attempted_at = excluded.attempted_at
+            """,
+            (source, dt, status, int(count), error, now_ts),
+        )
+
+    def collect_lhb(  # Wave 7B
+        self,
+        trade_date: str,
+        *,
+        timeout: float = 8.0,
+        fetcher: Optional[Callable[[str], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Collect free Dragon-Tiger List rows with graceful offline fallback."""
+        dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+        rows = fetch_lhb_daily(dt, timeout=timeout, fetcher=fetcher)
+        now_ts = _now_iso_bjt()
+        status = "ok" if rows else "empty"
+        try:
+            with closing(self._connect()) as conn, conn:
+                conn.executemany(
+                    """
+                    INSERT INTO intel_lhb_daily (
+                        trade_date, code, stock_name, reason, net_buy_amt, buy_amt, sell_amt, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(trade_date, code, reason) DO UPDATE SET
+                        stock_name = excluded.stock_name, net_buy_amt = excluded.net_buy_amt,
+                        buy_amt = excluded.buy_amt, sell_amt = excluded.sell_amt, fetched_at = excluded.fetched_at
+                    """,
+                    [
+                        (dt, r["code"], r["stock_name"], r["reason"], r["net_buy_amt"],
+                         r["buy_amt"], r["sell_amt"], now_ts)
+                        for r in rows
+                    ],
+                )
+                self._record_source_status(conn, "lhb", dt, status, len(rows), "", now_ts)
+        except sqlite3.Error as exc:
+            logger.warning("LHB persist failed for %s: %s", dt, exc)
+            return {"ok": False, "trade_date": dt, "rows": 0, "status": "error", "error": str(exc)}
+        return {"ok": True, "trade_date": dt, "rows": len(rows), "status": status}
+
+    def collect_margin(  # Wave 7B
+        self,
+        trade_date: str,
+        *,
+        timeout: float = 8.0,
+        fetcher: Optional[Callable[[str], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Collect free margin-balance (两融余额) rows with graceful offline fallback."""
+        dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+        rows = fetch_margin_balance(dt, timeout=timeout, fetcher=fetcher)
+        now_ts = _now_iso_bjt()
+        status = "ok" if rows else "empty"
+        try:
+            with closing(self._connect()) as conn, conn:
+                conn.executemany(
+                    """
+                    INSERT INTO intel_margin_daily (
+                        trade_date, exchange, margin_balance, margin_buy, short_balance, total_balance, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(trade_date, exchange) DO UPDATE SET
+                        margin_balance = excluded.margin_balance, margin_buy = excluded.margin_buy,
+                        short_balance = excluded.short_balance, total_balance = excluded.total_balance,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    [
+                        (dt, r["exchange"], r["margin_balance"], r["margin_buy"],
+                         r["short_balance"], r["total_balance"], now_ts)
+                        for r in rows
+                    ],
+                )
+                self._record_source_status(conn, "margin", dt, status, len(rows), "", now_ts)
+        except sqlite3.Error as exc:
+            logger.warning("Margin persist failed for %s: %s", dt, exc)
+            return {"ok": False, "trade_date": dt, "rows": 0, "status": "error", "error": str(exc)}
+        return {"ok": True, "trade_date": dt, "rows": len(rows), "status": status}
+
+    def collect_market_extras(
+        self, trade_date: str, *, timeout: float = 8.0,
+        lhb_fetcher: Optional[Callable[[str], Any]] = None,
+        margin_fetcher: Optional[Callable[[str], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Collect both free LHB and margin feeds; a single feed outage never affects the other."""
+        dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+        lhb = self.collect_lhb(dt, timeout=timeout, fetcher=lhb_fetcher)
+        margin = self.collect_margin(dt, timeout=timeout, fetcher=margin_fetcher)
+        return {"trade_date": dt, "lhb": lhb, "margin": margin}
+
+    def record_market_regime(self, trade_date: str, compass: Mapping[str, Any]) -> Dict[str, Any]:
+        """Persist the daily 4-dim market regime compass (read by scoreboard regime attribution)."""
+        dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+        now_ts = _now_iso_bjt()
+        payload = json.dumps(dict(compass), ensure_ascii=False, sort_keys=True)
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO intel_regime_daily (trade_date, regime, score, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(trade_date) DO UPDATE SET
+                    regime = excluded.regime, score = excluded.score,
+                    payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                """,
+                (dt, str(compass.get("regime") or "UNKNOWN"), float(compass.get("score") or 0.0), payload, now_ts),
+            )
+        return {"ok": True, "trade_date": dt, "regime": str(compass.get("regime") or "UNKNOWN")}
+
+    def record_sector_strength(self, trade_date: str, strength: Mapping[str, Any]) -> Dict[str, Any]:
+        """Persist the daily sector-strength + limit-up ladder snapshot idempotently."""
+        dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+        now_ts = _now_iso_bjt()
+        payload = json.dumps(dict(strength), ensure_ascii=False, sort_keys=True)
+        sectors = list(strength.get("sectors") or [])
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM intel_sector_strength WHERE trade_date = ?", (dt,))
+            conn.executemany(
+                """
+                INSERT INTO intel_sector_strength (
+                    trade_date, sector, ret_5d, rank, limit_up_count, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (dt, str(s.get("sector") or "未分类"), float(s.get("ret_5d") or 0.0),
+                     int(s.get("rank") or 0), int(s.get("limit_up_count") or 0), payload, now_ts)
+                    for s in sectors
+                ] or [(dt, "未分类", 0.0, 0, 0, payload, now_ts)],
+            )
+        return {"ok": True, "trade_date": dt, "sector_count": len(sectors)}
+
+    def record_auction_snapshot(
+        self, trade_date: str, quotes: Mapping[str, Any], *, captured_at: str = "",
+    ) -> Dict[str, Any]:
+        """Persist the 09:26 opening-auction snapshot (prices, gaps, volume surge stats)."""
+        dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+        snap = build_auction_snapshot(quotes, dt, captured_at=captured_at or _now_iso_bjt())
+        now_ts = _now_iso_bjt()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO intel_auction_snapshots (trade_date, captured_at, quotes_json, stats_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(trade_date) DO UPDATE SET
+                    captured_at = excluded.captured_at, quotes_json = excluded.quotes_json,
+                    stats_json = excluded.stats_json, updated_at = excluded.updated_at
+                """,
+                (dt, snap["captured_at"], json.dumps(snap["quotes"], ensure_ascii=False),
+                 json.dumps(snap["stats"], ensure_ascii=False), now_ts),
+            )
+        return {"ok": True, **snap}
+
+    def collect_market_structure(
+        self, trade_date: str, lake_dir: Optional[Path], *, timeout: float = 8.0,
+    ) -> Dict[str, Any]:
+        """Compute + persist the daily regime compass and sector strength from lake daily bars."""
+        dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+        start = (datetime.fromisoformat(dt) - timedelta(days=120)).date().isoformat()
+        daily = load_lake_daily_frame(lake_dir, start_date=start, end_date=dt)
+        ind_map = load_lake_industry_map(lake_dir, daily_df=daily)
+        if not ind_map and lake_dir is not None:
+            ind_map = load_lake_industry_map(lake_dir)
+        compass = compute_market_regime_compass(daily, dt)
+        strength = compute_sector_strength(daily, dt, industry_map=ind_map)
+        if not daily.empty:
+            self.record_market_regime(dt, compass)
+            self.record_sector_strength(dt, strength)
+        return {"market_regime": compass, "sector_strength": strength}
 
     def _upsert_one_flash(
         self, conn: sqlite3.Connection, item: Mapping[str, Any], trade_date: Optional[str], now_ts: str
@@ -1124,6 +1431,9 @@ class IntelStore:
         indices_fetcher: Optional[Callable[[str, float], str]] = None,
         breadth_fetcher: Optional[Callable[[], Sequence[Mapping[str, Any]]]] = None,
         cninfo_fetcher: Optional[Callable[[Sequence[str], str, str], Sequence[Mapping[str, Any]]]] = None,
+        lhb_fetcher: Optional[Callable[[str], Any]] = None,
+        margin_fetcher: Optional[Callable[[str], Any]] = None,
+        extras: bool = False,
     ) -> IntelCollectionResult:
         """Collect CCTV briefings, macro flashes, indices, breadth, and CNINFO announcements idempotently."""
         dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
@@ -1139,12 +1449,27 @@ class IntelStore:
             dt, timeout=timeout, shadow_db=shadow_db, lake_dir=lake_dir,
             cninfo_days=cninfo_days, cninfo_fetcher=cninfo_fetcher,
         )
-        has_any = any((n_cctv, macro_items, indices, breadth.get("total", 0) > 0, n_cninfo > 0))  # CHANGED
+        n_lhb, n_margin = self._collect_extras_if_enabled(
+            dt, timeout=timeout, extras=extras, lhb_fetcher=lhb_fetcher, margin_fetcher=margin_fetcher,
+        )
+        has_any = any((n_cctv, macro_items, indices, breadth.get("total", 0) > 0, n_cninfo > 0, n_lhb > 0, n_margin > 0))  # CHANGED
         return IntelCollectionResult(
             trade_date=dt, news_briefing_count=n_cctv, macro_flashes_count=n_macro,
             indices_count=len(indices), breadth_total=int(breadth.get("total") or 0),
             offline_fallback=not has_any, cninfo_announcements_count=n_cninfo,
+            lhb_count=n_lhb, margin_count=n_margin,
         )
+
+    def _collect_extras_if_enabled(
+        self, dt: str, *, timeout: float, extras: bool,
+        lhb_fetcher: Optional[Callable[[str], Any]],
+        margin_fetcher: Optional[Callable[[str], Any]],
+    ) -> Tuple[int, int]:
+        """Run free LHB + margin collection only when explicitly enabled or injected."""
+        if not (extras or lhb_fetcher is not None or margin_fetcher is not None):
+            return 0, 0
+        res = self.collect_market_extras(dt, timeout=timeout, lhb_fetcher=lhb_fetcher, margin_fetcher=margin_fetcher)
+        return int(res["lhb"].get("rows") or 0), int(res["margin"].get("rows") or 0)
 
     def poll_wscn_lives_incremental(
         self,
@@ -1157,7 +1482,9 @@ class IntelStore:
         """Poll WallstreetCN real-time flashes incrementally; report net-new insertions for dashboard refresh."""
         dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
         try:
-            items = collect_macro_flashes(dt, timeout=timeout, limit=limit, fetcher=macro_fetcher)
+            items = collect_macro_flashes(
+                dt, timeout=timeout, limit=limit, fetcher=macro_fetcher, raise_on_total_outage=True,
+            )
         except Exception as exc:
             logger.warning("WallstreetCN live poll failed (backoff 300s): %s", exc)
             return {"ok": False, "added": 0, "changed": False, "next_delay_sec": 300.0, "offline_fallback": True}
@@ -1185,8 +1512,13 @@ def _fetch_postmortem_inputs(
     tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     nav_rows = (
         conn.execute(
+            # Benchmarks (cash / passive_null) and MISSING_PRICE rows must never lead a
+            # performance leaderboard: they are not tradable alpha.
             "SELECT track, arm_id, total_equity, daily_return, cum_return, total_fees "
-            "FROM shadow_daily_nav WHERE trade_date = ? ORDER BY cum_return DESC",
+            "FROM shadow_daily_nav WHERE trade_date = ? "
+            "AND arm_id NOT IN ('cash', 'passive_null') "
+            "AND COALESCE(settle_quality, 'CLEAN') != 'MISSING_PRICE' "
+            "ORDER BY cum_return DESC",
             (dt,),
         ).fetchall()
         if "shadow_daily_nav" in tables
@@ -1298,7 +1630,10 @@ def _load_weekend_review_stats(
         conn.execute(
             "SELECT n.track, n.arm_id, n.cum_return, n.total_equity FROM shadow_daily_nav n "
             "JOIN (SELECT track, arm_id, MAX(trade_date) AS mdt FROM shadow_daily_nav WHERE trade_date <= ? GROUP BY track, arm_id) m "
-            "ON m.track = n.track AND m.arm_id = n.arm_id AND m.mdt = n.trade_date ORDER BY n.cum_return DESC",
+            "ON m.track = n.track AND m.arm_id = n.arm_id AND m.mdt = n.trade_date "
+            "WHERE n.arm_id NOT IN ('cash', 'passive_null') "
+            "AND COALESCE(n.settle_quality, 'CLEAN') != 'MISSING_PRICE' "
+            "ORDER BY n.cum_return DESC",
             (dt,),
         ).fetchall()
         if "shadow_daily_nav" in tables
@@ -1400,16 +1735,18 @@ def _row_to_briefing_dict(r: sqlite3.Row) -> Dict[str, Any]:
 
 
 def _read_intel_briefings_ro(
-    conn: sqlite3.Connection, tables: set[str], lim: int, max_dates: int = 14
+    conn: sqlite3.Connection, tables: set[str], lim: int, max_dates: int = 14,
+    cutoff_date: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, List[Dict[str, Any]]]]:
     if "intel_news_briefing" not in tables:
         return [], [], {}
+    cutoff = cutoff_date or "9999-12-31"
     rows = conn.execute(
         "SELECT trade_date, published_at, source, title, summary, sectors_json, sentiment "
-        "FROM intel_news_briefing WHERE trade_date IN ("
-        "SELECT DISTINCT trade_date FROM intel_news_briefing ORDER BY trade_date DESC LIMIT ?"
+        "FROM intel_news_briefing WHERE trade_date <= ? AND trade_date IN ("
+        "SELECT DISTINCT trade_date FROM intel_news_briefing WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT ?"
         ") ORDER BY trade_date DESC, published_at DESC",
-        (max_dates,),
+        (cutoff, cutoff, max_dates),
     ).fetchall()
     all_items = [_row_to_briefing_dict(r) for r in rows]
     dates, by_date = _group_rows_by_trade_date(all_items)
@@ -1429,16 +1766,18 @@ def _row_to_flash_dict(r: sqlite3.Row) -> Dict[str, Any]:
 
 
 def _read_intel_flashes_ro(
-    conn: sqlite3.Connection, tables: set[str], lim: int, max_dates: int = 14
+    conn: sqlite3.Connection, tables: set[str], lim: int, max_dates: int = 14,
+    cutoff_date: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, List[Dict[str, Any]]]]:
     if "intel_macro_flashes" not in tables:
         return [], [], {}
+    cutoff = cutoff_date or "9999-12-31"
     rows = conn.execute(
         "SELECT trade_date, published_at, channel, source, score, title, summary "
-        "FROM intel_macro_flashes WHERE trade_date IN ("
-        "SELECT DISTINCT trade_date FROM intel_macro_flashes ORDER BY trade_date DESC LIMIT ?"
+        "FROM intel_macro_flashes WHERE trade_date <= ? AND trade_date IN ("
+        "SELECT DISTINCT trade_date FROM intel_macro_flashes WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT ?"
         ") ORDER BY trade_date DESC, published_at DESC",
-        (max_dates,),
+        (cutoff, cutoff, max_dates),
     ).fetchall()
     all_items = [_row_to_flash_dict(r) for r in rows]
     dates, by_date = _group_rows_by_trade_date(all_items)
@@ -1481,12 +1820,15 @@ def _read_intel_pulses_ro(
     return pulses[0], dates, by_date
 
 
-def _read_intel_reviews_ro(conn: sqlite3.Connection, tables: set[str], lim: int) -> List[Dict[str, Any]]:
+def _read_intel_reviews_ro(
+    conn: sqlite3.Connection, tables: set[str], lim: int, cutoff_date: Optional[str] = None
+) -> List[Dict[str, Any]]:
     if "intel_audit_reviews" not in tables:
         return []
     rows = conn.execute(
         "SELECT review_key, report_date, report_type, title, summary, content_md, source, created_at "
-        "FROM intel_audit_reviews ORDER BY report_date DESC, created_at DESC LIMIT ?", (lim,)
+        "FROM intel_audit_reviews WHERE report_date <= ? ORDER BY report_date DESC, created_at DESC LIMIT ?",
+        (cutoff_date or "9999-12-31", lim),
     ).fetchall()
     return [
         {"review_key": str(r["review_key"]), "trade_date": str(r["report_date"]), "date": str(r["report_date"]), "published_at": str(r["report_date"]),
@@ -1783,6 +2125,10 @@ def _read_lake_cninfo_rows(
     return list(deduped.values())
 
 
+CNINFO_LIVE_DEADLINE_SECONDS = 90.0
+CNINFO_LIVE_BREAKER_THRESHOLD = 3
+
+
 def _fetch_cninfo_session_rows(
     http_session: requests.Session,
     active_symbols: Sequence[str],
@@ -1792,17 +2138,33 @@ def _fetch_cninfo_session_rows(
     end_dt: str,
     max_pages: int,
     name_map: Mapping[str, str],
+    *,
+    timeout: float = 8.0,
+    deadline_seconds: float = CNINFO_LIVE_DEADLINE_SECONDS,
+    breaker_threshold: int = CNINFO_LIVE_BREAKER_THRESHOLD,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     rows: List[Dict[str, Any]] = []
     errors: List[str] = []
+    deadline = time.monotonic() + max(0.1, float(deadline_seconds))
+    consecutive_timeouts = 0
     _preload_cninfo_org_ids(http_session, org_store)
     for code in active_symbols:
+        if time.monotonic() > deadline:
+            errors.append(f"DEADLINE_EXCEEDED:{deadline_seconds}s")
+            break
         try:
             df = _fetch_symbol_cninfo_events(
                 http_session, code, org_store, trading_dates,
                 max_pages=max_pages, is_forward=True, se_date=f"{start_dt}~{end_dt}",
             )
             rows.extend(_df_to_cninfo_dicts(df, start_dt, end_dt, name_map))
+            consecutive_timeouts = 0
+        except (requests.Timeout, TimeoutError) as exc:
+            consecutive_timeouts += 1
+            errors.append(f"{code}:timeout:{exc}")
+            if consecutive_timeouts >= max(1, int(breaker_threshold)):
+                errors.append(f"CIRCUIT_BREAKER_OPEN:cninfo_live_timeouts={consecutive_timeouts}")
+                break
         except Exception as exc:
             logger.warning("CNINFO live fetch failed for %s: %s", code, exc)
             errors.append(f"{code}:{exc}")
@@ -1819,6 +2181,8 @@ def _fetch_live_cninfo_rows(
     max_pages: int = 3,
     session: Optional[requests.Session] = None,
     fetcher: Optional[Callable[[Sequence[str], str, str], Sequence[Mapping[str, Any]]]] = None,
+    timeout: float = 8.0,
+    deadline_seconds: float = CNINFO_LIVE_DEADLINE_SECONDS,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     if not active_symbols:
         return [], []
@@ -1835,7 +2199,8 @@ def _fetch_live_cninfo_rows(
         http_session.headers.update(CNINFO_HEADERS)
     try:
         return _fetch_cninfo_session_rows(
-            http_session, active_symbols, org_store, trading_dates, start_dt, end_dt, max_pages, name_map
+            http_session, active_symbols, org_store, trading_dates, start_dt, end_dt, max_pages, name_map,
+            timeout=timeout, deadline_seconds=deadline_seconds,
         )
     finally:
         if session is None:
@@ -1852,6 +2217,7 @@ def collect_cninfo_announcements(
     symbols: Optional[Sequence[str]] = None,
     timeout: float = 8.0,
     max_pages: int = 3,
+    deadline_seconds: float = CNINFO_LIVE_DEADLINE_SECONDS,
     session: Optional[requests.Session] = None,
     fetcher: Optional[Callable[[Sequence[str], str, str], Sequence[Mapping[str, Any]]]] = None,
 ) -> Dict[str, Any]:
@@ -1871,6 +2237,7 @@ def collect_cninfo_announcements(
     live_rows, errors = _fetch_live_cninfo_rows(
         active_symbols, start_dt, end_dt, lake_dir, name_map,
         max_pages=max_pages, session=session, fetcher=fetcher,
+        timeout=timeout, deadline_seconds=deadline_seconds,
     )
     merged_by_id: Dict[str, Dict[str, Any]] = {}
     for item in [*disk_rows, *live_rows]:
@@ -1921,17 +2288,19 @@ def _row_to_cninfo_dict(r: sqlite3.Row) -> Dict[str, Any]:
 
 
 def _read_intel_cninfo_ro(
-    conn: sqlite3.Connection, tables: set[str], lim: int, max_dates: int = 14
+    conn: sqlite3.Connection, tables: set[str], lim: int, max_dates: int = 14,
+    cutoff_date: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, List[Dict[str, Any]]]]:
     if "intel_cninfo_announcements" not in tables:
         return [], [], {}
+    cutoff = cutoff_date or "9999-12-31"
     rows = conn.execute(
         "SELECT announcement_id, code, stock_name, ann_date, effective_trade_date, "
         "event_type, direction, title, adjunct_url, fetched_at "
-        "FROM intel_cninfo_announcements WHERE ann_date IN ("
-        "SELECT DISTINCT ann_date FROM intel_cninfo_announcements ORDER BY ann_date DESC LIMIT ?"
+        "FROM intel_cninfo_announcements WHERE ann_date <= ? AND ann_date IN ("
+        "SELECT DISTINCT ann_date FROM intel_cninfo_announcements WHERE ann_date <= ? ORDER BY ann_date DESC LIMIT ?"
         ") ORDER BY ann_date DESC, ABS(direction) DESC, code ASC, announcement_id DESC",
-        (max_dates,),
+        (cutoff, cutoff, max_dates),
     ).fetchall()
     all_items = [_row_to_cninfo_dict(r) for r in rows]
     dates, by_date = _group_rows_by_trade_date(all_items)
@@ -1965,6 +2334,658 @@ def _read_cctv_status_ro(
     }
 
 
+# ---------------------------------------------------------------------------
+# Wave 7B: lake market-structure analytics (regime compass, sector strength,
+# limit-up ladder, portfolio risk xray) and free LHB / margin intel collectors.
+# ---------------------------------------------------------------------------
+
+LIMIT_UP_PCT_THRESHOLD = 0.098
+_EARNINGS_MONTHS = frozenset({1, 4, 7, 10})
+_LHB_COLUMN_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("code", ("代码", "code", "symbol", "股票代码")),
+    ("stock_name", ("名称", "stock_name", "name", "股票名称")),
+    ("reason", ("上榜原因", "解读", "reason", "上榜原因说明")),
+    ("net_buy_amt", ("净买额", "龙虎榜净买额", "net_buy_amt")),
+    ("buy_amt", ("买入额", "龙虎榜买入额", "buy_amt")),
+    ("sell_amt", ("卖出额", "龙虎榜卖出额", "sell_amt")),
+)
+_MARGIN_COLUMN_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("margin_balance", ("融资余额", "margin_balance", "rzye")),
+    ("margin_buy", ("融资买入额", "margin_buy", "rzmre")),
+    ("short_balance", ("融券余额", "short_balance", "rqye")),
+    ("total_balance", ("融资融券余额", "total_balance", "rzrqye")),
+)
+
+
+def _query_lake_daily_frame(
+    con: duckdb.DuckDBPyConnection, lake_path: Path, start_date: Optional[str], end_date: Optional[str]
+) -> pd.DataFrame:
+    tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+    if "fact_daily_bfq" in tables:
+        src = "fact_daily_bfq"
+    else:
+        part_dir = lake_path / "fact_daily_bfq"
+        if not list(part_dir.glob("year=*/*.parquet")):
+            return pd.DataFrame()
+        src = f"read_parquet('{(part_dir / 'year=*' / '*.parquet').as_posix()}', hive_partitioning=true)"
+    where: List[str] = []
+    params: List[Any] = []
+    if start_date:
+        where.append("LEFT(CAST(trade_date AS VARCHAR), 10) >= ?")
+        params.append(normalize_date_str(start_date))
+    if end_date:
+        where.append("LEFT(CAST(trade_date AS VARCHAR), 10) <= ?")
+        params.append(normalize_date_str(end_date))
+    clause = f" WHERE {' AND '.join(where)}" if where else ""
+    df = con.execute(f"SELECT * FROM {src}{clause} ORDER BY code, trade_date", params).df()
+    if df.empty:
+        return df
+    df["code"] = df["code"].astype(str).str.strip().str.lower()
+    df["trade_date"] = df["trade_date"].astype(str).str.slice(0, 10)
+    return df
+
+
+def load_lake_daily_frame(
+    lake_dir: Optional[Path], *, start_date: Optional[str] = None, end_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """Read-only Main Board daily bars from DuckDB/Parquet lake; empty frame on any failure."""
+    if lake_dir is None:
+        return pd.DataFrame()
+    lake_path = Path(lake_dir)
+    if not lake_path.exists():
+        return pd.DataFrame()
+    try:
+        duck_path = lake_path / "ashare_lake.duckdb"
+        con = duckdb.connect(str(duck_path), read_only=True) if duck_path.exists() else duckdb.connect(":memory:")
+    except Exception as exc:
+        logger.warning("Lake open failed for %s: %s", lake_path, exc)
+        return pd.DataFrame()
+    try:
+        return _query_lake_daily_frame(con, lake_path, start_date, end_date)
+    except Exception as exc:
+        logger.warning("Lake daily query failed for %s: %s", lake_path, exc)
+        return pd.DataFrame()
+    finally:
+        con.close()
+
+
+def load_lake_instrument_frame(lake_dir: Optional[Path]) -> pd.DataFrame:
+    """Read dim_instrument (code, code_name/name, optional industry) read-only; empty on failure."""
+    if lake_dir is None:
+        return pd.DataFrame()
+    path = Path(lake_dir) / "dim_instrument.parquet"
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        df = pd.read_parquet(path)
+    except Exception as exc:
+        logger.warning("dim_instrument read failed: %s", exc)
+        return pd.DataFrame()
+    if "code" in df.columns:
+        df["code"] = df["code"].astype(str).str.strip().str.lower()
+    return df
+
+
+def load_lake_industry_map(
+    lake_dir: Optional[Path], *, daily_df: Optional[pd.DataFrame] = None,
+) -> Dict[str, str]:
+    """Best-effort code -> industry label from daily bars or dim_instrument."""
+    frame = daily_df if daily_df is not None else load_lake_instrument_frame(lake_dir)
+    if frame is None or frame.empty or "industry" not in frame.columns or "code" not in frame.columns:
+        return {}
+    out: Dict[str, str] = {}
+    for code, ind in zip(frame["code"].astype(str).str.lower(), frame["industry"].astype(str)):
+        label = str(ind).strip()
+        if label and label.lower() not in ("nan", "none"):
+            out.setdefault(code, label)
+    return out
+
+
+def _clip_unit(val: float) -> float:
+    return float(max(-1.0, min(1.0, val)))
+
+
+def _prep_regime_frame(daily_df: pd.DataFrame, trade_date: Optional[str]) -> pd.DataFrame:
+    df = daily_df.copy()
+    df["code"] = df["code"].astype(str).str.strip().str.lower()
+    df["trade_date"] = df["trade_date"].astype(str).str.slice(0, 10)
+    if trade_date:
+        df = df[df["trade_date"] <= normalize_date_str(trade_date)]
+    for col in ("close", "preclose", "amount", "turn", "volume"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "close" not in df.columns:
+        return pd.DataFrame()
+    if "pct_chg" in df.columns:
+        df["pct"] = pd.to_numeric(df["pct_chg"], errors="coerce") / 100.0
+    elif "preclose" in df.columns:
+        denom = df["preclose"].where(df["preclose"] > 0)
+        df["pct"] = (df["close"] / denom - 1.0).fillna(0.0)
+    else:
+        df["pct"] = df.groupby("code")["close"].pct_change().fillna(0.0)
+    return df.dropna(subset=["close"]).sort_values(["code", "trade_date"])
+
+
+def _bucket_spread_5d(df: pd.DataFrame, metric_col: str, top_frac: float = 0.3) -> float:
+    if metric_col not in df.columns or df.empty:
+        return 0.0
+    dates = sorted(df["trade_date"].unique())
+    if len(dates) < 2:
+        return 0.0
+    liq = df.groupby("code")[metric_col].mean().dropna()
+    if len(liq) < 4:
+        return 0.0
+    k = max(1, int(len(liq) * top_frac))
+    ordered = liq.sort_values(ascending=False)
+    sub = df[df["trade_date"].isin(dates[-5:])]
+    high = float(sub[sub["code"].isin(ordered.index[:k])]["pct"].mean())
+    low = float(sub[sub["code"].isin(ordered.index[-k:])]["pct"].mean())
+    if math.isnan(high) or math.isnan(low):
+        return 0.0
+    return high - low
+
+
+def _limit_up_stats(df: pd.DataFrame) -> Dict[str, float]:
+    work = df[["code", "trade_date", "pct"]].sort_values(["code", "trade_date"]).copy()
+    work["limit_up"] = work["pct"] >= LIMIT_UP_PCT_THRESHOLD
+    work["next_pct"] = work.groupby("code")["pct"].shift(-1)
+    work["next_limit_up"] = work.groupby("code")["limit_up"].shift(-1)
+    dates = sorted(work["trade_date"].unique())
+    latest = work[work["trade_date"] == dates[-1]]
+    events = work[work["limit_up"] & work["next_pct"].notna()]
+    premium = float(events["next_pct"].mean()) if len(events) else 0.0
+    cont = float(events["next_limit_up"].eq(True).mean()) if len(events) else 0.0
+    return {
+        "limit_up_count": int(latest["limit_up"].sum()),
+        "limit_up_next_day_premium": premium,
+        "limit_up_continuation_rate": cont,
+    }
+
+
+def _turnover_percentile_60d(df: pd.DataFrame) -> float:
+    if "amount" not in df.columns:
+        return 0.5
+    daily = df.groupby("trade_date")["amount"].sum().sort_index().tail(60)
+    if len(daily) < 2:
+        return 0.5
+    vals = daily.to_numpy(dtype=np.float64)
+    return float((vals <= vals[-1]).mean())
+
+
+def _regime_score(dims: Mapping[str, float]) -> float:
+    parts = (
+        _clip_unit(float(dims.get("size_spread_5d", 0.0)) / 0.02),
+        _clip_unit(float(dims.get("turnover_spread_5d", 0.0)) / 0.02),
+        _clip_unit((float(dims.get("limit_up_continuation_rate", 0.0)) - 0.3) / 0.4),
+        _clip_unit((float(dims.get("market_turnover_pct_60d", 0.5)) - 0.5) * 2.0),
+    )
+    return float(sum(parts) / len(parts))
+
+
+def compute_market_regime_compass(
+    daily_df: pd.DataFrame, trade_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Deterministic 4-dim Main Board style compass: size spread, turn/vol spread, limit-up
+    continuation premium, and market turnover 60d percentile (no lookahead past trade_date)."""
+    dt = normalize_date_str(trade_date) if trade_date else ""
+    empty = {"trade_date": dt, "regime": "UNKNOWN", "score": 0.0, "favorable": False,
+             "dimensions": {}, "notes": ["EMPTY_DAILY_FRAME"]}
+    if daily_df is None or daily_df.empty:
+        return empty
+    df = _prep_regime_frame(daily_df, trade_date)
+    if df.empty:
+        return empty
+    dims = {
+        "size_spread_5d": _bucket_spread_5d(df, "amount"),
+        "turnover_spread_5d": _bucket_spread_5d(df, "turn" if "turn" in df.columns else "volume"),
+        **_limit_up_stats(df),
+        "market_turnover_pct_60d": _turnover_percentile_60d(df),
+    }
+    score = round(_regime_score(dims), 4)
+    regime = "RISK_ON" if score >= 0.2 else ("RISK_OFF" if score <= -0.2 else "MIXED")
+    return {
+        "trade_date": dt or str(df["trade_date"].max()),
+        "regime": regime,
+        "score": score,
+        "favorable": regime == "RISK_ON",
+        "dimensions": {k: round(float(v), 6) for k, v in dims.items()},
+        "notes": [],
+    }
+
+
+def _attach_sector_labels(
+    df: pd.DataFrame, industry_map: Optional[Mapping[str, str]]
+) -> pd.DataFrame:
+    col = df["industry"].astype(str).str.strip() if "industry" in df.columns else pd.Series("", index=df.index)
+    mapped = df["code"].map(lambda c: str((industry_map or {}).get(str(c)) or ""))
+    df["sector"] = col.where(col != "", mapped.where(mapped != "", "未分类"))
+    return df
+
+
+def _limit_up_ladder(df: pd.DataFrame) -> Dict[str, Any]:
+    work = df[["code", "trade_date", "pct"]].sort_values(["code", "trade_date"]).copy()
+    work["lu"] = work["pct"] >= LIMIT_UP_PCT_THRESHOLD
+    streaks: List[int] = []
+    prev_code, run = None, 0
+    for code, is_lu in zip(work["code"], work["lu"]):
+        if code != prev_code:
+            prev_code, run = code, 0
+        run = run + 1 if is_lu else 0
+        streaks.append(run)
+    work["streak"] = streaks
+    dates = sorted(work["trade_date"].unique())
+    cur = work[work["trade_date"] == dates[-1]]
+    prev = work[work["trade_date"] == dates[-2]] if len(dates) >= 2 else work.iloc[0:0]
+    one, two = int((cur["streak"] == 1).sum()), int((cur["streak"] == 2).sum())
+    three = int((cur["streak"] >= 3).sum())
+    prev_one, prev_two = int((prev["streak"] == 1).sum()), int((prev["streak"] == 2).sum())
+    return {
+        "limit_up_count": one + two + three, "one_board": one, "two_board": two,
+        "three_plus_board": three,
+        "promotion_1_to_2_rate": round(two / prev_one, 4) if prev_one else None,
+        "promotion_2_to_3_rate": round(three / prev_two, 4) if prev_two else None,
+        "max_consecutive_boards": int(work["streak"].max()) if len(work) else 0,
+    }
+
+
+def _sector_row_ret_5d(df: pd.DataFrame) -> pd.DataFrame:
+    work = df.sort_values(["code", "trade_date"]).copy()
+    work["ret_5_raw"] = work.groupby("code")["pct"].transform(
+        lambda s: (1.0 + s).rolling(5, min_periods=1).apply(np.prod, raw=True) - 1.0
+    )
+    latest_date = str(work["trade_date"].max())
+    latest = work[work["trade_date"] == latest_date]
+    agg = latest.groupby("sector").agg(
+        ret_5d=("ret_5_raw", "mean"),
+        limit_up_count=("pct", lambda s: int((s >= LIMIT_UP_PCT_THRESHOLD).sum())),
+        member_count=("code", "nunique"),
+    ).reset_index()
+    agg = agg.sort_values(["ret_5d", "sector"], ascending=[False, True]).reset_index(drop=True)
+    agg["rank"] = range(1, len(agg) + 1)
+    return agg
+
+
+def compute_sector_strength(
+    daily_df: pd.DataFrame, trade_date: Optional[str] = None,
+    *, industry_map: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Daily Main Board sector relative strength, limit-up clustering, and 1->2->3 board ladder."""
+    dt = normalize_date_str(trade_date) if trade_date else ""
+    empty = {"trade_date": dt, "sectors": [], "limit_up_ladder": {}, "notes": ["EMPTY_DAILY_FRAME"]}
+    if daily_df is None or daily_df.empty:
+        return empty
+    df = _prep_regime_frame(daily_df, trade_date)
+    if df.empty:
+        return empty
+    df = _attach_sector_labels(df, industry_map)
+    agg = _sector_row_ret_5d(df)
+    sectors = [
+        {"sector": str(r["sector"]), "rank": int(r["rank"]), "ret_5d": round(float(r["ret_5d"]), 6),
+         "limit_up_count": int(r["limit_up_count"]), "member_count": int(r["member_count"])}
+        for _, r in agg.iterrows()
+    ]
+    return {
+        "trade_date": dt or str(df["trade_date"].max()),
+        "sectors": sectors,
+        "limit_up_ladder": _limit_up_ladder(df),
+        "notes": [] if sectors and sectors[0]["sector"] != "未分类" else ["INDUSTRY_UNAVAILABLE"],
+    }
+
+
+def _minefield_hits(titles: Sequence[str], needles: Sequence[str]) -> int:
+    return sum(1 for t in titles if any(k in t for k in needles))
+
+
+def compute_report_season_minefield(trade_date: Optional[str], cninfo_rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Flag Jan/Apr/Jul/Oct earnings windows and consecutive-loss / ST risk clusters."""
+    dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+    month = int(dt[5:7]) if len(dt) >= 7 else 0
+    titles = [str(r.get("title") or "") for r in (cninfo_rows or ())]
+    loss_n = _minefield_hits(titles, ("续亏", "连续亏损", "预亏", "首亏", "累计亏损"))
+    st_n = _minefield_hits(titles, ("ST", "退市风险", "风险警示"))
+    earnings_window = month in _EARNINGS_MONTHS
+    warnings: List[str] = []
+    if earnings_window:
+        warnings.append(f"EARNINGS_WINDOW: {month:02d} 月为业绩预告/年报季报密集披露窗口，注意爆雷风险")
+    if loss_n:
+        warnings.append(f"CONSECUTIVE_LOSS_CLUSTER: {loss_n} 条亏损类公告")
+    if st_n:
+        warnings.append(f"ST_RISK_CLUSTER: {st_n} 条 ST/退市风险公告")
+    return {"trade_date": dt, "earnings_window": earnings_window,
+            "consecutive_loss_count": loss_n, "st_risk_count": st_n,
+            "warnings": warnings, "gating": False}
+
+
+def _returns_matrix(closes: pd.DataFrame) -> pd.DataFrame:
+    return closes.pct_change().replace([np.inf, -np.inf], np.nan)
+
+
+def _beta_vs_market(port_ret: pd.Series, mkt_ret: pd.Series) -> Optional[float]:
+    joined = pd.concat([port_ret, mkt_ret], axis=1).dropna()
+    if len(joined) < 5:
+        return None
+    var = float(joined.iloc[:, 1].var(ddof=0))
+    if var <= 1e-12:
+        return None
+    cov = float(np.cov(joined.iloc[:, 0], joined.iloc[:, 1], ddof=0)[0, 1])
+    return round(cov / var, 4)
+
+
+def _avg_pairwise_corr(returns: pd.DataFrame) -> Optional[float]:
+    if returns.shape[1] < 2:
+        return None
+    corr = returns.corr(min_periods=8).to_numpy(dtype=np.float64)
+    iu = np.triu_indices_from(corr, k=1)
+    vals = corr[iu]
+    vals = vals[np.isfinite(vals)]
+    return round(float(vals.mean()), 4) if vals.size else None
+
+
+def _industry_concentration(norm: Mapping[str, float], ind_map: Mapping[str, str]) -> Dict[str, Any]:
+    by_sector: Dict[str, float] = {}
+    for sym, w in norm.items():
+        sec = ind_map.get(sym, "未分类")
+        by_sector[sec] = by_sector.get(sec, 0.0) + w
+    top = max(by_sector.items(), key=lambda kv: kv[1])
+    return {
+        "top_sector": top[0], "top_weight_pct": round(top[1] * 100.0, 2),
+        "hhi": round(sum(v * v for v in by_sector.values()), 4),
+        "by_sector": {k: round(v * 100.0, 2) for k, v in sorted(by_sector.items(), key=lambda kv: -kv[1])},
+    }
+
+
+def _portfolio_beta(rets: pd.DataFrame, norm: Mapping[str, float], held: Sequence[str]) -> Optional[float]:
+    if not held:
+        return None
+    port_ret = sum(rets[c].fillna(0.0) * norm[c] for c in held)
+    return _beta_vs_market(port_ret, rets.mean(axis=1))
+
+
+def _normalize_weight_map(positions: Mapping[str, float]) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    for key, raw in (positions or {}).items():
+        val = float(raw if raw is not None else 0.0)
+        if val > 0.0:
+            out[str(key)] = val
+    return out
+
+
+def _risk_lake_corr_beta(
+    norm: Mapping[str, float], lake_dir: Optional[Path], dt: str,
+) -> Optional[Dict[str, Any]]:
+    start = (datetime.fromisoformat(dt) - timedelta(days=90)).date().isoformat()
+    daily = load_lake_daily_frame(lake_dir, start_date=start, end_date=dt)
+    if daily.empty:
+        return None
+    closes = daily.pivot_table(index="trade_date", columns="code", values="close", aggfunc="last").tail(30)
+    rets = _returns_matrix(closes)
+    held = [c for c in norm if c in rets.columns]
+    return {
+        "avg_pairwise_corr_20d": _avg_pairwise_corr(rets[held]),
+        "portfolio_beta_vs_mainboard": _portfolio_beta(rets, norm, held),
+        "sample_sessions": int(len(rets)),
+    }
+
+
+def compute_portfolio_risk_xray(
+    positions: Mapping[str, float], lake_dir: Optional[Path], trade_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only hidden factor concentration: industry %, avg pairwise 20d corr, beta vs Main Board."""
+    base: Dict[str, Any] = {"available": False, "gating": False,
+                             "note": "Informational read-only telemetry; never blocks orders."}
+    weights = _normalize_weight_map(positions)
+    if not weights:
+        return {**base, "reason": "NO_POSITIONS"}
+    total = sum(weights.values())
+    norm = {k: v / total for k, v in weights.items()}
+    out: Dict[str, Any] = {
+        **base, "industry_concentration": _industry_concentration(norm, load_lake_industry_map(lake_dir)),
+        "avg_pairwise_corr_20d": None, "portfolio_beta_vs_mainboard": None,
+    }
+    dt = normalize_date_str(trade_date) if trade_date else _today_bjt()
+    metrics = _risk_lake_corr_beta(norm, lake_dir, dt)
+    if metrics is None:
+        return {**out, "reason": "NO_LAKE_DATA"}
+    return {**out, **metrics, "available": True}
+
+
+# ---------------------------------------------------------------------------
+# Wave 7B: free Dragon-Tiger List (龙虎榜) and margin balance (两融余额) intel.
+# ---------------------------------------------------------------------------
+
+def _bounded_akshare(fn_name: str, kwargs: Mapping[str, Any], timeout: float) -> pd.DataFrame:
+    """Run an AkShare frame fetcher in the bounded executor (caller handles failures)."""
+    def _run() -> pd.DataFrame:
+        import akshare as ak  # local import keeps boot fast & optional
+        fn = getattr(ak, fn_name, None)
+        if fn is None:
+            return pd.DataFrame()
+        out = fn(**dict(kwargs))
+        return out if isinstance(out, pd.DataFrame) else pd.DataFrame()
+
+    fut = _akshare_executor().submit(_run)
+    try:
+        return fut.result(timeout=max(0.1, float(timeout)))
+    except concurrent.futures.TimeoutError:
+        fut.cancel()
+        raise
+
+
+def _pick_alias(row: Mapping[str, Any], aliases: Sequence[str]) -> Any:
+    for key in aliases:
+        if key in row and row[key] is not None:
+            return row[key]
+    return None
+
+
+def _finite_float_or_none(raw: Any) -> Optional[float]:
+    val = _to_finite_float(raw)
+    return None if val is None else float(val)
+
+
+def _normalize_lhb_rows(raw: Any, day: str) -> List[Dict[str, Any]]:
+    records = raw.to_dict("records") if isinstance(raw, pd.DataFrame) else list(raw or [])
+    out: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        raw_code = _pick_alias(rec, _LHB_COLUMN_ALIASES[0][1])
+        try:
+            code = normalize_main_board_symbol(str(raw_code))
+        except ValueError:
+            continue
+        reason = _clean_text(_pick_alias(rec, _LHB_COLUMN_ALIASES[2][1]), 80)
+        out[(code, reason)] = {
+            "trade_date": day, "code": code,
+            "stock_name": _clean_text(_pick_alias(rec, _LHB_COLUMN_ALIASES[1][1]), 40),
+            "reason": reason,
+            "net_buy_amt": _finite_float_or_none(_pick_alias(rec, _LHB_COLUMN_ALIASES[3][1])),
+            "buy_amt": _finite_float_or_none(_pick_alias(rec, _LHB_COLUMN_ALIASES[4][1])),
+            "sell_amt": _finite_float_or_none(_pick_alias(rec, _LHB_COLUMN_ALIASES[5][1])),
+        }
+    return list(out.values())
+
+
+def fetch_lhb_daily(dt: str, *, timeout: float = 8.0, fetcher: Optional[Callable[[str], Any]] = None) -> List[Dict[str, Any]]:
+    """Free 龙虎榜 rows for dt; bounded-timeout AkShare with graceful [] fallback."""
+    day = normalize_date_str(dt)
+    try:
+        if fetcher is not None:
+            raw = fetcher(day)
+        else:
+            raw = _bounded_akshare(
+                "stock_lhb_detail_em",
+                {"start_date": day.replace("-", ""), "end_date": day.replace("-", "")}, timeout,
+            )
+    except Exception as exc:
+        logger.warning("LHB fetch unavailable for %s: %s", day, exc)
+        return []
+    return _normalize_lhb_rows(raw, day)
+
+
+def _margin_exchange_rows(raw: Any, day: str, exchange: str) -> List[Dict[str, Any]]:
+    records = raw.to_dict("records") if isinstance(raw, pd.DataFrame) else list(raw or [])
+    out: List[Dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        row = {"trade_date": day, "exchange": exchange}
+        for field, aliases in _MARGIN_COLUMN_ALIASES:
+            row[field] = _finite_float_or_none(_pick_alias(rec, aliases))
+        if any(row[f] is not None for f, _ in _MARGIN_COLUMN_ALIASES):
+            out.append(row)
+    return out
+
+
+def _default_margin_rows(day: str, timeout: float) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    compact = day.replace("-", "")
+    for exchange, fn_name, kwargs in (
+        ("sse", "stock_margin_sse", {"start_date": compact, "end_date": compact}),
+        ("szse", "stock_margin_szse", {"date": compact}),
+    ):
+        try:
+            df = _bounded_akshare(fn_name, kwargs, timeout)
+            rows.extend(_margin_exchange_rows(df, day, exchange))
+        except Exception as exc:
+            logger.warning("Margin balance %s fetch unavailable for %s: %s", exchange.upper(), day, exc)
+    return rows
+
+
+def fetch_margin_balance(dt: str, *, timeout: float = 8.0, fetcher: Optional[Callable[[str], Any]] = None) -> List[Dict[str, Any]]:
+    """Free 两融余额 rows for dt; bounded-timeout AkShare with graceful [] fallback."""
+    day = normalize_date_str(dt)
+    try:
+        return _normalize_margin_rows(fetcher(day) if fetcher is not None else _default_margin_rows(day, timeout), day)
+    except Exception as exc:
+        logger.warning("Margin balance fetch unavailable for %s: %s", day, exc)
+        return []
+
+
+def _normalize_margin_rows(raw: Any, day: str) -> List[Dict[str, Any]]:
+    records = raw.to_dict("records") if isinstance(raw, pd.DataFrame) else list(raw or [])
+    rows: List[Dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        exchange = str(_pick_alias(rec, ("exchange", "交易所", "market")) or "all").strip().lower()
+        row: Dict[str, Any] = {"trade_date": day, "exchange": exchange}
+        for field, aliases in _MARGIN_COLUMN_ALIASES:
+            row[field] = _finite_float_or_none(_pick_alias(rec, aliases))
+        if any(row[f] is not None for f, _ in _MARGIN_COLUMN_ALIASES):
+            rows.append(row)
+    return rows
+
+
+def _auction_quote_entry(sym: str, q: Any) -> Optional[Dict[str, Any]]:
+    getter = q.get if isinstance(q, Mapping) else (lambda k, d=None: getattr(q, k, d))
+    price = _finite_float_or_none(getter("price", None))
+    prev_close = _finite_float_or_none(getter("prev_close", None))
+    if price is None or price <= 0:
+        return None
+    gap = (price / prev_close - 1.0) if (prev_close and prev_close > 0) else None
+    return {
+        "symbol": sym, "price": price, "prev_close": prev_close,
+        "open": _finite_float_or_none(getter("open", None)),
+        "high": _finite_float_or_none(getter("high", None)),
+        "low": _finite_float_or_none(getter("low", None)),
+        "volume": _finite_float_or_none(getter("volume", None)),
+        "amount": _finite_float_or_none(getter("amount", None)),
+        "gap_pct": round(gap, 6) if gap is not None else None,
+    }
+
+
+def _gap_stats(entries: Sequence[Mapping[str, Any]], gaps: Sequence[float]) -> Dict[str, Any]:
+    arr = np.asarray(gaps, dtype=np.float64) if gaps else np.asarray([], dtype=np.float64)
+    has = bool(arr.size)
+    return {
+        "quote_count": len(entries),
+        "avg_gap_pct": round(float(arr.mean()), 6) if has else None,
+        "median_gap_pct": round(float(np.median(arr)), 6) if has else None,
+        "max_gap_pct": round(float(arr.max()), 6) if has else None,
+        "gap_up_count": int((arr > 0).sum()) if has else 0,
+        "gap_down_count": int((arr < 0).sum()) if has else 0,
+        "total_volume": float(sum(float(e["volume"] or 0.0) for e in entries)),
+    }
+
+
+def build_auction_snapshot(quotes: Mapping[str, Any], trade_date: str, *, captured_at: str = "") -> Dict[str, Any]:
+    """Compact 09:26 opening-auction snapshot payload: prices, gaps, and volume stats."""
+    entries = [e for sym, q in sorted((quotes or {}).items()) if (e := _auction_quote_entry(str(sym), q)) is not None]
+    gaps = [e["gap_pct"] for e in entries if e["gap_pct"] is not None]
+    return {"trade_date": normalize_date_str(trade_date), "captured_at": captured_at,
+            "quotes": entries, "stats": _gap_stats(entries, gaps)}
+
+
+# ---------------------------------------------------------------------------
+# Wave 7B: read-only snapshot helpers for the new tables.
+# ---------------------------------------------------------------------------
+
+def _read_latest_date_rows_ro(
+    conn: sqlite3.Connection, tables: set, table: str, dt: Optional[str], lim: int,
+    order_col: str = "net_buy_amt DESC",
+) -> List[Dict[str, Any]]:
+    if table not in tables:
+        return []
+    if dt:
+        row = conn.execute(f"SELECT MAX(trade_date) AS d FROM {table} WHERE trade_date <= ?", (dt,)).fetchone()
+    else:
+        row = conn.execute(f"SELECT MAX(trade_date) AS d FROM {table}").fetchone()
+    latest = str(row["d"]) if row is not None and row["d"] else ""
+    if not latest:
+        return []
+    rows = conn.execute(
+        f"SELECT * FROM {table} WHERE trade_date = ? ORDER BY {order_col} LIMIT ?", (latest, lim)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _read_json_metric_ro(conn: sqlite3.Connection, tables: set, table: str, dt: Optional[str]) -> Dict[str, Any]:
+    if table not in tables:
+        return {}
+    if dt:
+        row = conn.execute(f"SELECT * FROM {table} WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1", (dt,)).fetchone()
+    else:
+        row = conn.execute(f"SELECT * FROM {table} ORDER BY trade_date DESC LIMIT 1").fetchone()
+    if row is None:
+        return {}
+    payload = _safe_json_loads(dict(row).get("payload_json"), {})
+    return payload if isinstance(payload, dict) and payload else dict(row)
+
+
+def _read_auction_snapshot_ro(conn: sqlite3.Connection, tables: set, dt: Optional[str]) -> Dict[str, Any]:
+    if "intel_auction_snapshots" not in tables:
+        return {}
+    if dt:
+        row = conn.execute("SELECT * FROM intel_auction_snapshots WHERE trade_date = ?", (dt,)).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT * FROM intel_auction_snapshots WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1",
+                (dt,),
+            ).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM intel_auction_snapshots ORDER BY trade_date DESC LIMIT 1").fetchone()
+    if row is None:
+        return {}
+    return {
+        "trade_date": str(row["trade_date"]), "captured_at": str(row["captured_at"]),
+        "quotes": _safe_json_loads(row["quotes_json"], []),
+        "stats": _safe_json_loads(row["stats_json"], {}),
+    }
+
+
+def _read_wave7b_extras_ro(
+    conn: sqlite3.Connection, tables: set, trade_date: Optional[str], lim: int,
+) -> Dict[str, Any]:
+    return {
+        "lhb_daily": _read_latest_date_rows_ro(conn, tables, "intel_lhb_daily", trade_date, lim),
+        "margin_balance": _read_latest_date_rows_ro(conn, tables, "intel_margin_daily", trade_date, lim, "exchange ASC"),
+        "market_regime": _read_json_metric_ro(conn, tables, "intel_regime_daily", trade_date),
+        "sector_strength": _read_json_metric_ro(conn, tables, "intel_sector_strength", trade_date),
+        "auction_snapshot": _read_auction_snapshot_ro(conn, tables, trade_date),
+    }
+
+
 def load_intel_snapshot(
     db_path: Optional[Path],
     *,
@@ -1980,6 +3001,8 @@ def load_intel_snapshot(
         "news_by_date": {}, "news_dates": [], "cctv_status": {},
         "macro_by_date": {}, "macro_dates": [],
         "pulse_by_date": {}, "pulse_dates": [],
+        "lhb_daily": [], "margin_balance": [], "market_regime": {},
+        "sector_strength": {}, "auction_snapshot": {},
     }
     conn = _connect_ro(db_path)
     if conn is None:
@@ -1991,10 +3014,10 @@ def load_intel_snapshot(
                 return empty
             lim = max(1, int(limit))
             n_dates = max(1, int(max_dates))
-            news_items, news_dates, news_by_date = _read_intel_briefings_ro(conn, tables, lim, n_dates)
-            macro_items, macro_dates, macro_by_date = _read_intel_flashes_ro(conn, tables, lim, n_dates)
+            news_items, news_dates, news_by_date = _read_intel_briefings_ro(conn, tables, lim, n_dates, trade_date)
+            macro_items, macro_dates, macro_by_date = _read_intel_flashes_ro(conn, tables, lim, n_dates, trade_date)
             latest_pulse, pulse_dates, pulse_by_date = _read_intel_pulses_ro(conn, tables, trade_date, n_dates)
-            cninfo_items, cninfo_dates, cninfo_by_date = _read_intel_cninfo_ro(conn, tables, lim, n_dates)
+            cninfo_items, cninfo_dates, cninfo_by_date = _read_intel_cninfo_ro(conn, tables, lim, n_dates, trade_date)
             cctv_status = _read_cctv_status_ro(conn, tables, trade_date, news_dates)
             pms = (
                 [dict(r) for r in conn.execute("SELECT * FROM intel_trade_postmortems ORDER BY created_at DESC LIMIT ?", (lim,)).fetchall()]
@@ -2006,7 +3029,7 @@ def load_intel_snapshot(
                 "news_briefing": news_items,
                 "macro_flashes": macro_items,
                 "market_pulse": latest_pulse,
-                "audit_reviews": _read_intel_reviews_ro(conn, tables, lim),
+                "audit_reviews": _read_intel_reviews_ro(conn, tables, lim, trade_date),
                 "postmortems": pms,
                 "bot_playbooks": _read_bot_playbooks_ro(conn, tables),
                 "cninfo_announcements": cninfo_items,
@@ -2019,6 +3042,7 @@ def load_intel_snapshot(
                 "macro_dates": macro_dates,
                 "pulse_by_date": pulse_by_date,
                 "pulse_dates": pulse_dates,
+                **_read_wave7b_extras_ro(conn, tables, trade_date, lim),
             }
     except sqlite3.Error:
         return empty

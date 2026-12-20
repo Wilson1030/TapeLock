@@ -29,6 +29,7 @@ from tapelock.sandbox import (
     TRACK_B_MIN_HURDLE,
     TrackAAllocator,
     TrackBAllocator,
+    _sizing_reference,
 )
 from tapelock.shadow import LiveQuote, _quote_matches_trade_date
 
@@ -616,14 +617,17 @@ def _compute_track_b_hurdle(
     lim_up = allocator.resolve_limit_up(sym, dt, top_q)
     if lim_up is None:
         return False, TRACK_B_MIN_HURDLE
-    qty = buy_ord.qty if buy_ord is not None else allocator.max_affordable_lots_at_limit(cash_available, lim_up)
+    qty = buy_ord.qty if buy_ord is not None else allocator.max_affordable_lots_at_limit(cash_available, lim_up, trade_date=dt)
     if qty < 100:
         return False, TRACK_B_MIN_HURDLE
+    # Align with sandbox.py: fee ratios come from the expected fill notional, not the limit-up price.
+    fill_px = _sizing_reference(top_q) if top_q is not None else None
     passed, hurdle, _ = allocator.evaluate_entry_hurdle(
         lim_up, qty, lcb_gross_h=plan_meta.get("lcb_gross_h"),
         c_uncert=float(plan_meta.get("c_uncert", 0.005)),
         horizon_h=int(plan_meta.get("horizon_h", 5)),
         sigma_daily=float(plan_meta.get("sigma_daily", 0.02)),
+        fill_px=fill_px, trade_date=dt,
     )
     return passed, hurdle
 
@@ -836,10 +840,13 @@ def _build_track_orders(
     alloc_a = TrackAAllocator(include_transfer_fee=include_transfer_fee)
     alloc_b = TrackBAllocator(include_transfer_fee=include_transfer_fee)
     sells_a, oid = alloc_a.build_sell_orders(pf_a, weights, quotes_map, dt, eq_a, 1)
+    # NOTE: TrackBAllocator's `track_a_verified` keyword is the allocator's own-track
+    # verification gate; Track B must consult `track_b_verified` so a Track A promotion/verification
+    # state never gates Track B exits (and vice versa).
     sells_b, oid = alloc_b.build_sell_orders(
         pf_b, weights, quotes_map, dt, oid,
         is_alpha_incumbent=plan_meta.get("is_alpha_incumbent"),
-        track_a_verified=bool(plan_meta.get("track_a_verified", False)),
+        track_a_verified=bool(plan_meta.get("track_b_verified", False)),
         is_passive_null=bool(plan_meta.get("is_passive_null", False)),
     )
     sell_steps_a = [_format_sell_step("A", o, quotes_map[o.symbol], dt, band_dec, include_transfer_fee) for o in sells_a]
@@ -1084,6 +1091,62 @@ def _build_verified_notes(gate: Mapping[str, Any]) -> List[str]:
     return notes
 
 
+def _resolve_plan_orders_and_notes(
+    dt: str,
+    quotes_map: Mapping[str, QuoteBar],
+    pf_a: PortfolioState,
+    pf_b: PortfolioState,
+    eq_a: Decimal,
+    weights: Optional[Dict[str, float]],
+    plan_meta: Mapping[str, Any],
+    band_pct: float,
+    gap_abort_pct: float,
+    include_transfer_fee: bool,
+    *,
+    ledger_db: Optional[Path] = None,
+    shadow_db: Optional[Path] = None,
+) -> Tuple[Dict[str, Any], Dict[str, float], List[str]]:
+    """Promotion-gated plan flow (no demotion flags involved)."""
+    if weights is None:
+        return _build_hold_no_plan_orders(pf_a, pf_b), {}, [
+            "未提供目标权重计划 (--plan-json)：保持现有持仓不动 (HOLD / 无调仓委托)。",
+            "高开超过撤单阈值或涨停封死时放弃买入，留存现金。",
+        ]
+    gate = _verify_plan_promotion_gate(plan_meta, ledger_db, shadow_db)
+    if not gate["track_a_ok"] and not gate["track_b_ok"]:
+        msg = gate["reason_a"] or gate["reason_b"] or "PROMOTION_GATE_REJECTED"
+        return _build_hold_no_plan_orders(pf_a, pf_b, reason=msg), {}, [
+            f"晋级门禁拦截：{msg}（未通过盲测锁盒批次回执与分轨实盘执行一致性裁决，禁止自动下单）。",
+            "高开超过撤单阈值或涨停封死时放弃买入，留存现金。",
+        ]
+    eff_meta = {**plan_meta, "track_a_verified": bool(gate["track_a_ok"]), "track_b_verified": bool(gate["track_b_ok"])}
+    if gate["reason_b"]:
+        eff_meta["track_b_gate_reason"] = gate["reason_b"]
+    res = _build_track_orders(
+        dt, quotes_map, pf_a, pf_b, eq_a, weights, eff_meta, to_decimal(band_pct), to_decimal(gap_abort_pct), include_transfer_fee,
+    )
+    return res, weights, _build_verified_notes(gate)
+
+
+def _merge_demoted_survivor(
+    demoted: Mapping[str, Any],
+    normal: Mapping[str, Any],
+    demote_a: bool,
+    demote_b: bool,
+) -> Dict[str, Any]:
+    """Merge a per-track DEMOTED_SELL_ONLY result with the surviving track's plan orders."""
+    return {
+        "sell_steps_a": demoted["sell_steps_a"] if demote_a else normal["sell_steps_a"],
+        "sell_steps_b": demoted["sell_steps_b"] if demote_b else normal["sell_steps_b"],
+        "buy_steps_a": demoted["buy_steps_a"] if demote_a else normal["buy_steps_a"],
+        "buy_steps_b": demoted["buy_steps_b"] if demote_b else normal["buy_steps_b"],
+        "pf_a_post": demoted["pf_a_post"] if demote_a else normal["pf_a_post"],
+        "pf_b_post": demoted["pf_b_post"] if demote_b else normal["pf_b_post"],
+        "buy_b": None if demote_b else normal["buy_b"],
+        "buy_b_reason": "DEMOTED_SELL_ONLY" if demote_b else normal["buy_b_reason"],
+    }
+
+
 def _resolve_card_orders_and_notes(
     dt: str,
     quotes_map: Mapping[str, QuoteBar],
@@ -1105,29 +1168,24 @@ def _resolve_card_orders_and_notes(
             "策略触发降级保护 (DEMOTED_SELL_ONLY)：停止一切风险增仓，按 T+1 与涨跌停物理约束执行合法只卖不买清仓。",
             "清仓恢复现金后，须由新候选策略通过完整 Stage 1（盲测锁盒）与 Stage 2（实盘对齐）门禁方可重新激活。",
         ]
-        res = _build_demoted_sell_only_orders(
+        demoted = _build_demoted_sell_only_orders(
             dt, quotes_map, pf_a, pf_b, demote_a, demote_b, to_decimal(band_pct), include_transfer_fee, notes, "DEMOTED_SELL_ONLY",
         )
-        return res, {}, notes
-    if weights is None:
-        return _build_hold_no_plan_orders(pf_a, pf_b), {}, [
-            "未提供目标权重计划 (--plan-json)：保持现有持仓不动 (HOLD / 无调仓委托)。",
-            "高开超过撤单阈值或涨停封死时放弃买入，留存现金。",
-        ]
-    gate = _verify_plan_promotion_gate(plan_meta, ledger_db, shadow_db)
-    if not gate["track_a_ok"] and not gate["track_b_ok"]:
-        msg = gate["reason_a"] or gate["reason_b"] or "PROMOTION_GATE_REJECTED"
-        return _build_hold_no_plan_orders(pf_a, pf_b, reason=msg), {}, [
-            f"晋级门禁拦截：{msg}（未通过盲测锁盒批次回执与分轨实盘执行一致性裁决，禁止自动下单）。",
-            "高开超过撤单阈值或涨停封死时放弃买入，留存现金。",
-        ]
-    eff_meta = {**plan_meta, "track_a_verified": bool(gate["track_a_ok"]), "track_b_verified": bool(gate["track_b_ok"])}
-    if gate["reason_b"]:
-        eff_meta["track_b_gate_reason"] = gate["reason_b"]
-    res = _build_track_orders(
-        dt, quotes_map, pf_a, pf_b, eq_a, weights, eff_meta, to_decimal(band_pct), to_decimal(gap_abort_pct), include_transfer_fee,
+        if demote_a and demote_b:
+            return demoted, {}, notes
+        # Per-track isolation: DEMOTED_SELL_ONLY is strictly scoped to the demoted track. The
+        # surviving track keeps its normal promotion-gated plan flow so a Track A demotion never
+        # suppresses a verified Track B buy (and vice versa).
+        normal_res, normal_weights, normal_notes = _resolve_plan_orders_and_notes(
+            dt, quotes_map, pf_a, pf_b, eq_a, weights, plan_meta, band_pct, gap_abort_pct,
+            include_transfer_fee, ledger_db=ledger_db, shadow_db=shadow_db,
+        )
+        merged = _merge_demoted_survivor(demoted, normal_res, demote_a, demote_b)
+        return merged, normal_weights, [*notes, *normal_notes]
+    return _resolve_plan_orders_and_notes(
+        dt, quotes_map, pf_a, pf_b, eq_a, weights, plan_meta, band_pct, gap_abort_pct,
+        include_transfer_fee, ledger_db=ledger_db, shadow_db=shadow_db,
     )
-    return res, weights, _build_verified_notes(gate)
 
 
 def build_1440_action_card(

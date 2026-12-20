@@ -28,7 +28,7 @@ from tapelock.intel import (
 from tapelock.lake import BUILD_PHASES, DEFAULT_CNINFO_WORKERS, DEFAULT_LAKE_DIR, LakeManager  # CHANGED
 from tapelock.mcp_refiner import run_refiner_mcp
 from tapelock.mcp_trader import run_trader_mcp
-from tapelock.migrate import migrate_ashare_sim
+from tapelock.migrate import migrate_ashare_sim, reconcile_legacy_shadow
 from tapelock.models import PortfolioState
 from tapelock.publish import DEFAULT_BRANCH, DEFAULT_REMOTE_URL, DEFAULT_REPO_DIR, publish_to_github_pages
 from tapelock.replay import DEFAULT_ARCHIVE_DIR, DEFAULT_ASHARE_SIM_DB, run_replay
@@ -61,9 +61,13 @@ def _today_bjt() -> str:
 
 
 def _load_json_opt(path: Optional[Path]) -> Any:
-    if path is None or not Path(path).exists():
+    if path is None:
         return None
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    p = Path(path)
+    if not p.exists():
+        # An explicitly requested JSON input that is missing is a hard error, not "no data".
+        raise FileNotFoundError(f"JSON input not found: {p}")
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def _write_output(path: Optional[Path], content: str) -> None:
@@ -121,7 +125,14 @@ def _handle_lake(args: argparse.Namespace) -> int:
             cninfo_workers=args.cninfo_workers,
         )
     print(json.dumps(stats.__dict__, indent=2, ensure_ascii=False))
-    return int(args.daily and bool(stats.failed_tasks))  # CHANGED
+    degraded = getattr(stats, "cninfo_status", "ok") == "degraded"  # CHANGED
+    if stats.failed_tasks or degraded:
+        print(
+            f"Lake run incomplete: failed_tasks={len(stats.failed_tasks)} cninfo_status={stats.cninfo_status}",
+            file=sys.stderr, flush=True,
+        )
+        return 1
+    return 0
 
 
 def _load_quotes_for_cli(args: argparse.Namespace, trade_date: str) -> Dict[str, Any]:
@@ -176,9 +187,16 @@ def _parse_orders_json(orders_raw: Any) -> Dict[tuple[str, str], List[ShadowOrde
 
 
 def _run_shadow_settle(args: argparse.Namespace, dt: str, quotes: Dict[str, Any]) -> str:
-    ledger = ShadowLedger(args.shadow_db)
+    ledger = ShadowLedger(args.shadow_db, lake_dir=getattr(args, "lake_dir", None))
     if not ledger.list_arms():
         ledger.init_arena(challenger_ids=("challenger",), started_date=dt)
+    else:
+        # Core arms + idempotent ex-date corporate actions before matching (parity with scheduler).
+        ledger.ensure_core_arms(started_date=dt)
+    try:
+        ledger.apply_corp_actions_for_date(dt)
+    except Exception as exc:  # pragma: no cover - feed outages must not block settlement
+        print(f"corp actions unavailable for {dt}: {exc}", file=sys.stderr, flush=True)
     orders_by_arm = _parse_orders_json(_load_json_opt(args.orders_json))
     summary = ledger.run_shadow_session(dt, quotes, orders_by_arm, snapshot_dir=args.snapshot_dir)
     out_obj = {
@@ -257,6 +275,16 @@ def _handle_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_reconcile_legacy(args: argparse.Namespace) -> int:
+    report = reconcile_legacy_shadow(
+        source_db=args.source_db,
+        target_shadow_db=args.target_db,
+        trade_date=args.trade_date,
+    )
+    print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+
 def _handle_intel(args: argparse.Namespace) -> int:
     dt = args.trade_date or _today_bjt()
     db_target = args.intel_db or args.shadow_db
@@ -279,8 +307,13 @@ def _handle_intel(args: argparse.Namespace) -> int:
         )
         print(json.dumps({**cctv_res, "cninfo": cninfo_res}, indent=2, ensure_ascii=False))
         return 0
-    coll = IntelStore(db_target).collect_all(dt, shadow_db=args.shadow_db, lake_dir=args.lake_dir)
-    print(json.dumps(coll.__dict__, indent=2, ensure_ascii=False))
+    store = IntelStore(db_target)
+    coll = store.collect_all(dt, shadow_db=args.shadow_db, lake_dir=args.lake_dir, extras=not getattr(args, "dry_run", False))
+    try:
+        structure = store.collect_market_structure(dt, args.lake_dir)
+    except Exception:
+        structure = {}
+    print(json.dumps({**coll.__dict__, "market_structure": structure}, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -307,6 +340,7 @@ def _handle_schedule(args: argparse.Namespace) -> int:
         orders_provider=orders_provider,
         eod_candidates_provider=lambda dt: DailyScheduler.load_default_eod_candidates(args.shadow_db, dt),
         postclose_lake_enabled=not args.defer_lake,  # CHANGED
+        intel_market_extras=not args.dry_run,  # Wave 7B: live LHB + margin feeds
     )
     sched = DailyScheduler(cfg)
     if args.step:
@@ -372,11 +406,42 @@ def _handle_backtest(args: argparse.Namespace) -> int:
         end_date=args.end,
         max_symbols=args.max_symbols,
         output_dir=args.output_dir,
+        track=getattr(args, "track", "A"),
+        ledger_db=getattr(args, "ledger_db", None),
     )
     payload = _to_json_payload(res)
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
     passed = payload.get("passed", payload.get("ok", True)) if isinstance(payload, Mapping) else True
     return 0 if passed else 1
+
+
+def _handle_register_strategy(args: argparse.Namespace) -> int:
+    """AST-audit and register a candidate strategy into StrategyRegistry(shadow_db)."""
+    from tapelock.mcp_refiner import audit_candidate_formula
+    from tapelock.strategies.protocol import StrategySpec
+    from tapelock.strategies.registry import StrategyRegistry
+    from tapelock.sandbox import compile_sanitized_policy
+
+    source_code = Path(args.source_file).read_text(encoding="utf-8") if args.source_file else str(args.source or "")
+    audit = audit_candidate_formula(source_code)
+    if not audit.get("valid"):
+        print(json.dumps({"ok": False, "audit": audit}, indent=2, ensure_ascii=False))
+        return 1
+    tracks = tuple(t.strip().upper() for t in str(args.tracks or "A,B").split(",") if t.strip()) or ("A",)
+    signal_fn, _compiled = compile_sanitized_policy(source_code)
+    registry = StrategyRegistry(Path(args.shadow_db))
+    spec = StrategySpec(
+        strategy_id=str(args.strategy_id).strip(),
+        name=str(args.name or args.strategy_id).strip(),
+        description=str(args.description or ""),
+        source_code=source_code,
+        signal_fn=signal_fn,
+        params={},
+        tracks=tracks,
+    )
+    reg = registry.register_candidate(spec, source="cli")
+    print(json.dumps({"ok": True, "audit": audit, "strategy": reg}, indent=2, ensure_ascii=False, default=str))
+    return 0
 
 
 def _handle_judge(args: argparse.Namespace) -> int:
@@ -391,6 +456,7 @@ def _handle_judge(args: argparse.Namespace) -> int:
         track=args.track,
         register_challenger=not args.no_register,
         max_symbols=args.max_symbols,
+        ledger_db=args.ledger_db,
     )
     payload = _to_json_payload(res)
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
@@ -412,6 +478,7 @@ def _handle_evolve(args: argparse.Namespace) -> int:
         track=args.track,
         max_symbols=args.max_symbols,
         promote=bool(args.promote),
+        ledger_db=args.ledger_db,
     )
     payload = _to_json_payload(res)
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
@@ -439,6 +506,23 @@ def _handle_bots(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_health_check(args: argparse.Namespace) -> int:
+    """08:10 pre-market self-test probe (same checks as scheduler step premarket_health_0810)."""
+    dt = args.trade_date or _today_bjt()
+    cfg = SchedulerConfig(
+        shadow_db=args.shadow_db,
+        ledger_db=args.ledger_db,
+        lake_dir=args.lake_dir,
+        snapshot_dir=args.snapshot_dir,
+        output_dir=args.output_dir,
+        dashboard_output=args.dashboard_out,
+        dry_run=bool(args.dry_run),
+    )
+    out = DailyScheduler(cfg).run_premarket_health_0810(dt)
+    print(json.dumps(out, indent=2, ensure_ascii=False, default=str))
+    return 0 if out.get("healthy") else 1
+
+
 def _add_schedule_publish_subparsers(sub: argparse._SubParsersAction) -> None:
     p_sch = sub.add_parser("schedule", help="Run unified daily trading + incremental lake scheduler step or loop.")
     sch_grp = p_sch.add_mutually_exclusive_group()
@@ -463,6 +547,16 @@ def _add_schedule_publish_subparsers(sub: argparse._SubParsersAction) -> None:
     p_sch.add_argument("--interval", type=float, default=30.0)
     p_sch.add_argument("--max-iterations", type=int, default=None)
 
+    p_hc = sub.add_parser("health-check", help="Run the 08:10 pre-market self-test probe (DBs, lake, paths).")
+    p_hc.add_argument("--trade-date", type=str, default=None)
+    p_hc.add_argument("--shadow-db", type=Path, default=DEFAULT_SHADOW_DB)
+    p_hc.add_argument("--ledger-db", type=Path, default=DEFAULT_LEDGER_DB)
+    p_hc.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR)
+    p_hc.add_argument("--snapshot-dir", type=Path, default=DEFAULT_SNAPSHOT_DIR)
+    p_hc.add_argument("--output-dir", type=Path, default=DEFAULT_DATA_DIR / "daily_cards")
+    p_hc.add_argument("--dashboard-out", type=Path, default=DEFAULT_DATA_DIR / "dashboard.html")
+    p_hc.add_argument("--dry-run", action="store_true")
+
     p_pub = sub.add_parser("publish", help="Publish static dashboard HTML into isolated GitHub Pages clone.")
     p_pub.add_argument("--html", type=Path, default=DEFAULT_DATA_DIR / "dashboard.html")
     p_pub.add_argument("--repo-dir", type=Path, default=DEFAULT_REPO_DIR)
@@ -478,6 +572,11 @@ def _add_p4_subparsers(sub: argparse._SubParsersAction) -> None:
     p_mig.add_argument("--source-db", type=Path, default=DEFAULT_ASHARE_SIM_DB)
     p_mig.add_argument("--target-db", type=Path, default=DEFAULT_SHADOW_DB)
     p_mig.add_argument("--config-path", type=Path, default=None)
+
+    p_rec = sub.add_parser("reconcile-legacy", help="Authoritatively reconcile shadow.db cash, positions, and pending orders from retired ashare_sim.")
+    p_rec.add_argument("--source-db", type=Path, default=DEFAULT_ASHARE_SIM_DB)
+    p_rec.add_argument("--target-db", type=Path, default=DEFAULT_SHADOW_DB)
+    p_rec.add_argument("--trade-date", type=str, default=None)
 
     p_int = sub.add_parser("intel", help="Collect or inspect live CCTV briefings, macro flashes, breadth, and postmortems.")
     int_grp = p_int.add_mutually_exclusive_group()
@@ -517,6 +616,8 @@ def _add_research_bot_subparsers(sub: argparse._SubParsersAction) -> None:
     p_bt.add_argument("--end", required=True, type=str)
     p_bt.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR)
     p_bt.add_argument("--shadow-db", type=Path, default=DEFAULT_SHADOW_DB)
+    p_bt.add_argument("--ledger-db", type=Path, default=DEFAULT_LEDGER_DB)
+    p_bt.add_argument("--track", choices=["A", "B"], default="A")
     p_bt.add_argument("--max-symbols", type=int, default=120)
     p_bt.add_argument("--output-dir", type=Path, default=None)
 
@@ -527,6 +628,7 @@ def _add_research_bot_subparsers(sub: argparse._SubParsersAction) -> None:
     p_jg.add_argument("--track", choices=["A", "B"], default="A")
     p_jg.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR)
     p_jg.add_argument("--shadow-db", type=Path, default=DEFAULT_SHADOW_DB)
+    p_jg.add_argument("--ledger-db", type=Path, default=DEFAULT_LEDGER_DB)
     p_jg.add_argument("--max-symbols", type=int, default=120)
     p_jg.add_argument("--no-register", action="store_true")
 
@@ -539,6 +641,7 @@ def _add_research_bot_subparsers(sub: argparse._SubParsersAction) -> None:
     p_ev.add_argument("--track", choices=["A", "B"], default="A")
     p_ev.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR)
     p_ev.add_argument("--shadow-db", type=Path, default=DEFAULT_SHADOW_DB)
+    p_ev.add_argument("--ledger-db", type=Path, default=DEFAULT_LEDGER_DB)
     p_ev.add_argument("--max-symbols", type=int, default=120)
     p_ev.add_argument("--promote", action="store_true")
 
@@ -552,6 +655,15 @@ def _add_research_bot_subparsers(sub: argparse._SubParsersAction) -> None:
     p_bots.add_argument("--shadow-db", type=Path, default=DEFAULT_SHADOW_DB)
     p_bots.add_argument("--bots", type=str, default=None)
     p_bots.add_argument("--dry-run", action="store_true")
+
+    p_reg = sub.add_parser("register-strategy", help="AST-audit and register a candidate strategy into StrategyRegistry.")
+    p_reg.add_argument("--strategy-id", required=True, type=str)
+    p_reg.add_argument("--source", type=str, default="")
+    p_reg.add_argument("--source-file", type=Path, default=None)
+    p_reg.add_argument("--name", type=str, default="")
+    p_reg.add_argument("--description", type=str, default="")
+    p_reg.add_argument("--tracks", type=str, default="A,B")
+    p_reg.add_argument("--shadow-db", type=Path, default=DEFAULT_SHADOW_DB)
 
 
 def _add_core_subparsers(sub: argparse._SubParsersAction) -> None:
@@ -582,6 +694,7 @@ def _add_core_subparsers(sub: argparse._SubParsersAction) -> None:
     p_sh.add_argument("--trade-date", type=str, default=None)
     p_sh.add_argument("--symbols", type=str, default="")
     p_sh.add_argument("--shadow-db", type=Path, default=DEFAULT_SHADOW_DB)
+    p_sh.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR)
     p_sh.add_argument("--trial-db", "--ledger-db", type=Path, default=DEFAULT_LEDGER_DB)  # CHANGED
     p_sh.add_argument("--snapshot-dir", type=Path, default=DEFAULT_SNAPSHOT_DIR)
     p_sh.add_argument("--quotes-json", type=Path, default=None)
@@ -603,7 +716,7 @@ def _add_core_subparsers(sub: argparse._SubParsersAction) -> None:
     p_dash.add_argument("--preview-json", type=Path, default=None)
     p_dash.add_argument("--card-json", type=Path, default=None)
     p_dash.add_argument("--trade-date", type=str, default=None)
-    p_dash.add_argument("--output", type=Path, default=Path("dashboard.html"))
+    p_dash.add_argument("--output", type=Path, default=DEFAULT_DATA_DIR / "dashboard.html")
     p_dash.add_argument("--host", type=str, default="127.0.0.1")
     p_dash.add_argument("--port", type=int, default=8780)
 
@@ -629,12 +742,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "shadow": _handle_shadow,
         "dashboard": _handle_dashboard,
         "migrate": _handle_migrate,
+        "reconcile-legacy": _handle_reconcile_legacy,
         "intel": _handle_intel,
         "schedule": _handle_schedule,
+        "health-check": _handle_health_check,
         "publish": _handle_publish,
         "mcp-trader": _handle_mcp_trader,
         "mcp-refiner": _handle_mcp_refiner,
         "backtest": _handle_backtest,
+        "register-strategy": _handle_register_strategy,
         "judge": _handle_judge,
         "evolve": _handle_evolve,
         "bots": _handle_bots,

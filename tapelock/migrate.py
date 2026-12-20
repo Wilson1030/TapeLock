@@ -14,7 +14,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from tapelock.intel import _clean_text, ensure_intel_schema
 from tapelock.rules import normalize_date_str, normalize_main_board_symbol, q2, q4
@@ -97,6 +97,26 @@ class MigrationReport:
     skipped_existing: int = 0
     idempotent_noop: bool = False
     warning: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ReconcileLegacyReport:
+    """Structured summary of an authoritative ashare_sim -> shadow.db reconciliation run."""
+
+    source_db: str
+    target_db: str
+    trade_date: str
+    backup_path: str
+    bots_reconciled: int
+    cash_updated: int
+    positions_replaced: int
+    orders_expired: int
+    orders_inserted: int
+    idempotent_noop: bool
+    per_bot: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -899,7 +919,17 @@ def _load_source_indices_and_breadth(
             dt = normalize_date_str(str(idx_row["trade_date"]))
             code = str(idx_row["code"]).lower()
             pct_raw = float(idx_row["pct_chg"] or 0.0)
-            pct = pct_raw / 100.0 if abs(pct_raw) > 0.35 else pct_raw
+            # Derive the ratio from prices when available: the legacy 0.35 magnitude heuristic
+            # mis-scaled ordinary index moves (e.g. +0.25% stored as 0.25 became +25%).
+            prev_c, last_c = idx_row["prev_close"], idx_row["close_price"]
+            try:
+                prev_f, last_f = float(prev_c or 0.0), float(last_c or 0.0)
+            except (TypeError, ValueError):
+                prev_f, last_f = 0.0, 0.0
+            if prev_f > 0.0 and last_f > 0.0:
+                pct = last_f / prev_f - 1.0
+            else:
+                pct = pct_raw / 100.0
             indices_by_dt.setdefault(dt, []).append(
                 {"code": code, "name": _INDEX_DISPLAY_NAMES.get(code, str(idx_row["name"] or code)), "last": float(idx_row["close_price"]), "pct": pct}
             )
@@ -1069,4 +1099,402 @@ def migrate_ashare_sim(
         sell_only_legacy_symbols=res["legacy_syms"],
         skipped_existing=res["skipped"],
         idempotent_noop=(total_new == 0 and res["skipped"] > 0),
+    )
+
+
+def _backup_sqlite_online(target_db: Path) -> Path:
+    """Create a timestamped online SQLite backup before modifying target_db."""
+    backup_dir = target_db.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    now_bjt = datetime.now(BJT)
+    backup_path = backup_dir / f"shadow_pre_reconcile_{now_bjt.strftime('%Y%m%d_%H%M%S')}.db"
+    if backup_path.exists():
+        backup_path = backup_dir / f"shadow_pre_reconcile_{now_bjt.strftime('%Y%m%d_%H%M%S_%f')}.db"
+    src_conn = sqlite3.connect(str(target_db), timeout=10.0)
+    try:
+        dst_conn = sqlite3.connect(str(backup_path))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+    return backup_path
+
+
+def _reconcile_bot_cash(
+    dst: sqlite3.Connection,
+    track: str,
+    bid: str,
+    init_cash: float,
+    cash_bal: float,
+    dt: str,
+    now_ts: str,
+) -> int:
+    cash_str = str(q2(cash_bal))
+    row = dst.execute(
+        "SELECT cash_balance FROM shadow_arms WHERE track = ? AND arm_id = ?",
+        (track, bid),
+    ).fetchone()
+    if row is None:
+        dst.execute(
+            """
+            INSERT INTO shadow_arms (
+                track, arm_id, arm_role, initial_cash, initial_equity, cash_balance,
+                total_fees, total_dividend_tax, started_date, updated_at
+            ) VALUES (?, ?, 'migrated_bot', ?, ?, ?, '0.00', '0.00', ?, ?)
+            """,
+            (track, bid, str(q2(init_cash)), str(q2(init_cash)), cash_str, dt, now_ts),
+        )
+        return 1
+    if str(row["cash_balance"]) != cash_str:
+        dst.execute(
+            "UPDATE shadow_arms SET cash_balance = ?, updated_at = ? WHERE track = ? AND arm_id = ?",
+            (cash_str, now_ts, track, bid),
+        )
+        return 1
+    return 0
+
+
+def _load_arm_lot_history(
+    dst: sqlite3.Connection, track: str, bid: str
+) -> Tuple[Dict[str, str], Dict[int, str]]:
+    """Return ({symbol: earliest real buy_date}, {lot_id: symbol}) for an arm."""
+    earliest: Dict[str, str] = {}
+    lot_symbol: Dict[int, str] = {}
+    for r in dst.execute(
+        "SELECT lot_id, symbol, buy_date FROM shadow_positions WHERE track = ? AND arm_id = ?",
+        (track, bid),
+    ).fetchall():
+        sym, buy_dt = str(r[1]), str(r[2] or "")
+        lot_symbol[int(r[0])] = sym
+        if buy_dt and (sym not in earliest or buy_dt < earliest[sym]):
+            earliest[sym] = buy_dt
+    return earliest, lot_symbol
+
+
+def _repoint_position_receipts(
+    dst: sqlite3.Connection, track: str, bid: str, lot_symbol: Mapping[int, str],
+    new_lots_by_symbol: Mapping[str, Sequence[int]],
+) -> None:
+    """Keep migration_receipts pointing at the replaced lot ids (prevents 2x duplication).
+
+    Reconcile deletes and re-inserts shadow_positions rows, which mints brand-new lot_ids. If
+    the receipts keep the stale ids, the next ``migrate`` run sees no matching rows, deletes
+    nothing, and inserts the whole position again - doubling every holding.
+    """
+    rows = dst.execute(
+        "SELECT source_pk, target_pk FROM migration_receipts "
+        "WHERE source_table = 'positions' AND source_pk LIKE ?",
+        (f"{bid}:%",),
+    ).fetchall()
+    if not rows:
+        return
+    now_ts = _now_iso_bjt()
+    for r in rows:
+        src_pk = str(r[0])
+        old_ids = [int(x) for x in str(r[1] or "").split(",") if x.strip().isdigit()]
+        symbols = {lot_symbol[i] for i in old_ids if i in lot_symbol}
+        # Fall back to the symbol encoded in the source primary key when the lot rows are gone.
+        if not symbols:
+            raw_sym = src_pk.split(":", 1)[1]
+            canon_sym, _ = _normalize_or_flag_legacy(raw_sym)
+            symbols = {canon_sym}
+        new_ids: List[int] = []
+        for sym in symbols:
+            new_ids.extend(new_lots_by_symbol.get(sym, ()))
+        if new_ids:
+            dst.execute(
+                "UPDATE migration_receipts SET target_pk = ?, migrated_at = ? "
+                "WHERE source_table = 'positions' AND source_pk = ?",
+                (",".join(str(i) for i in sorted(new_ids)), now_ts, src_pk),
+            )
+        else:
+            dst.execute(
+                "DELETE FROM migration_receipts WHERE source_table = 'positions' AND source_pk = ?",
+                (src_pk,),
+            )
+
+
+def _reconcile_bot_positions(
+    dst: sqlite3.Connection,
+    track: str,
+    bid: str,
+    pos_rows: List[sqlite3.Row],
+    prev_dt: str,
+    dt: str,
+) -> int:
+    history_buy_dates, lot_symbol = _load_arm_lot_history(dst, track, bid)
+    expected_lots: List[Tuple[str, int, str, str, str]] = []
+    legacy_syms: set[str] = set()
+    for pos in pos_rows:
+        raw_sym = str(pos["symbol"])
+        canon_sym, is_legacy = _normalize_or_flag_legacy(raw_sym)
+        if is_legacy:
+            legacy_syms.add(canon_sym)
+        cost_str = str(q4(pos["avg_cost"] or 0.0))
+        # Preserve the real entry date instead of stamping every lot with yesterday.
+        real_first = history_buy_dates.get(canon_sym) or prev_dt
+        first_dt = min(real_first, prev_dt)
+        lots = _build_position_lots(
+            int(pos["total_qty"]),
+            int(pos["sellable_qty"]),
+            first_dt,
+            dt,
+            dt,
+        )
+        for qty, buy_dt, unlock_dt in lots:
+            expected_lots.append((canon_sym, int(qty), cost_str, buy_dt, unlock_dt))
+    expected_lots.sort()
+
+    for canon_sym in sorted(legacy_syms):
+        # sell_only_legacy flags must survive reconciliation, not only the initial migration.
+        dst.execute(
+            """
+            INSERT INTO migrated_position_flags (track, arm_id, symbol, sell_only_legacy, reason)
+            VALUES (?, ?, ?, 1, 'NON_MAIN_BOARD_LEGACY')
+            ON CONFLICT(track, arm_id, symbol) DO UPDATE SET
+                sell_only_legacy = 1,
+                reason = excluded.reason
+            """,
+            (track, bid, canon_sym),
+        )
+
+    existing_lots = [
+        (str(r[0]), int(r[1]), str(r[2]), str(r[3]), str(r[4]))
+        for r in dst.execute(
+            """
+            SELECT symbol, qty, cost_price, buy_date, unlock_after_date
+            FROM shadow_positions
+            WHERE track = ? AND arm_id = ?
+            ORDER BY symbol ASC, qty ASC, cost_price ASC, buy_date ASC, unlock_after_date ASC
+            """,
+            (track, bid),
+        ).fetchall()
+    ]
+    if existing_lots == expected_lots:
+        return 0
+
+    dst.execute("DELETE FROM shadow_positions WHERE track = ? AND arm_id = ?", (track, bid))
+    new_lots_by_symbol: Dict[str, List[int]] = {}
+    for canon_sym, qty, cost_str, buy_dt, unlock_dt in expected_lots:
+        cur = dst.execute(
+            """
+            INSERT INTO shadow_positions (
+                track, arm_id, symbol, qty, cost_price, buy_date, unlock_after_date, pending_cash_div
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '0.00')
+            """,
+            (track, bid, canon_sym, qty, cost_str, buy_dt, unlock_dt),
+        )
+        new_lots_by_symbol.setdefault(canon_sym, []).append(int(cur.lastrowid))
+    _repoint_position_receipts(dst, track, bid, lot_symbol, new_lots_by_symbol)
+    return 1
+
+
+def _order_signature(
+    trade_date: str,
+    symbol: str,
+    side: str,
+    order_type: str,
+    qty: int,
+    cond_low: Optional[float],
+    cond_high: Optional[float],
+    reason: str,
+) -> Tuple[str, str, str, str, int, Optional[float], Optional[float], str]:
+    return (
+        trade_date,
+        symbol,
+        side,
+        order_type,
+        qty,
+        round(cond_low, 4) if cond_low is not None else None,
+        round(cond_high, 4) if cond_high is not None else None,
+        reason,
+    )
+
+
+def _build_desired_orders(
+    pending_src_rows: List[sqlite3.Row],
+    dt: str,
+    now_ts: str,
+) -> List[Tuple[Tuple[str, str, str, str, int, Optional[float], Optional[float], str], str]]:
+    desired: List[Tuple[Tuple[str, str, str, str, int, Optional[float], Optional[float], str], str]] = []
+    for o in pending_src_rows:
+        canon_sym, _ = _normalize_or_flag_legacy(_s_or(o["symbol"]))
+        sig = _order_signature(
+            dt,
+            canon_sym,
+            _s_or(o["side"]).upper(),
+            _s_or(o["order_type"], "MARKET").upper(),
+            int(o["qty"]),
+            _opt_float(o["cond_low"]),
+            _opt_float(o["cond_high"]),
+            _s_or(o["reason"]),
+        )
+        desired.append((sig, _s_or(o["created_at"], now_ts)))
+    return desired
+
+
+def _partition_existing_orders(
+    existing_rows: List[sqlite3.Row],
+    desired: List[Tuple[Tuple[str, str, str, str, int, Optional[float], Optional[float], str], str]],
+) -> Tuple[List[int], List[int]]:
+    unmatched_desired = list(range(len(desired)))
+    expired_ids: List[int] = []
+    for r in existing_rows:
+        oid = int(r["order_id"])
+        if str(r["status"]).upper() != "PENDING":
+            expired_ids.append(oid)
+            continue
+        sig = _order_signature(
+            normalize_date_str(str(r["trade_date"])),
+            str(r["symbol"]),
+            str(r["side"]).upper(),
+            str(r["order_type"]).upper(),
+            int(r["qty"]),
+            _opt_float(r["cond_low"]),
+            _opt_float(r["cond_high"]),
+            _s_or(r["reason"]),
+        )
+        matched_idx = next((idx for idx in unmatched_desired if desired[idx][0] == sig), None)
+        if matched_idx is not None:
+            unmatched_desired.remove(matched_idx)
+        else:
+            expired_ids.append(oid)
+    return expired_ids, unmatched_desired
+
+
+def _reconcile_bot_orders(
+    dst: sqlite3.Connection,
+    track: str,
+    bid: str,
+    pending_src_rows: List[sqlite3.Row],
+    dt: str,
+    now_ts: str,
+) -> Tuple[int, int]:
+    desired = _build_desired_orders(pending_src_rows, dt, now_ts)
+    existing_rows = dst.execute(
+        """
+        SELECT order_id, trade_date, symbol, side, order_type, qty, cond_low, cond_high, status, reason
+        FROM shadow_orders
+        WHERE track = ? AND arm_id = ? AND status IN ('WAIT', 'PENDING')
+        ORDER BY order_id ASC
+        """,
+        (track, bid),
+    ).fetchall()
+    expired_ids, unmatched_desired = _partition_existing_orders(existing_rows, desired)
+
+    for oid in expired_ids:
+        dst.execute(
+            "UPDATE shadow_orders SET status = 'EXPIRED', reject_reason = 'legacy_reconcile_cleanup', settled_at = ? WHERE order_id = ?",
+            (now_ts, oid),
+        )
+    for idx in unmatched_desired:
+        sig, submitted_at = desired[idx]
+        o_dt, canon_sym, side, order_type, qty, cond_low, cond_high, reason = sig
+        dst.execute(
+            """
+            INSERT INTO shadow_orders (
+                trade_date, track, arm_id, symbol, side, order_type, qty, expected_price,
+                cond_low, cond_high, status, exec_price, filled_qty, amount, fee, dividend_tax,
+                shortfall_bps, reject_reason, reason, submitted_at, settled_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'PENDING', NULL, 0, 0.0, 0.0, 0.0, NULL, '', ?, ?, NULL)
+            """,
+            (o_dt, track, bid, canon_sym, side, order_type, qty, cond_low, cond_high, reason, submitted_at),
+        )
+    return len(expired_ids), len(unmatched_desired)
+
+
+def _load_legacy_reconcile_snapshot(
+    src_path: Path, dt: str
+) -> Tuple[List[sqlite3.Row], Dict[str, List[sqlite3.Row]], Dict[str, List[sqlite3.Row]]]:
+    with _open_source_snapshot(src_path) as src:
+        bots = src.execute("SELECT bot_id, track, initial_cash, cash_balance FROM bots ORDER BY bot_id ASC").fetchall()
+        pos_by_bot: Dict[str, List[sqlite3.Row]] = {}
+        for r in src.execute("SELECT bot_id, symbol, total_qty, sellable_qty, avg_cost FROM positions WHERE total_qty > 0 ORDER BY bot_id ASC, symbol ASC").fetchall():
+            pos_by_bot.setdefault(str(r["bot_id"]), []).append(r)
+        ord_by_bot: Dict[str, List[sqlite3.Row]] = {}
+        for r in src.execute("SELECT order_id, trade_date, bot_id, symbol, side, order_type, qty, cond_low, cond_high, reason, created_at FROM orders WHERE status = 'PENDING' ORDER BY bot_id ASC, order_id ASC").fetchall():
+            if normalize_date_str(str(r["trade_date"])) == dt:
+                ord_by_bot.setdefault(str(r["bot_id"]), []).append(r)
+    return bots, pos_by_bot, ord_by_bot
+
+
+def _apply_reconcile_tx(
+    dst: sqlite3.Connection,
+    bots: List[sqlite3.Row],
+    pos_by_bot: Mapping[str, List[sqlite3.Row]],
+    ord_by_bot: Mapping[str, List[sqlite3.Row]],
+    prev_dt: str,
+    dt: str,
+    now_ts: str,
+) -> Tuple[Dict[str, int], List[Dict[str, Any]]]:
+    counts = {"cash_updated": 0, "positions_replaced": 0, "orders_expired": 0, "orders_inserted": 0}
+    per_bot: List[Dict[str, Any]] = []
+    for b in bots:
+        bid = str(b["bot_id"])
+        init_cash = float(b["initial_cash"] if b["initial_cash"] is not None else 100000.0)
+        cash_bal = float(b["cash_balance"] if b["cash_balance"] is not None else init_cash)
+        track = _map_track(str(b["track"] or ""), init_cash, bid)
+        c_upd = _reconcile_bot_cash(dst, track, bid, init_cash, cash_bal, dt, now_ts)
+        p_rep = _reconcile_bot_positions(dst, track, bid, list(pos_by_bot.get(bid, [])), prev_dt, dt)
+        o_exp, o_ins = _reconcile_bot_orders(dst, track, bid, list(ord_by_bot.get(bid, [])), dt, now_ts)
+        counts["cash_updated"] += c_upd
+        counts["positions_replaced"] += p_rep
+        counts["orders_expired"] += o_exp
+        counts["orders_inserted"] += o_ins
+        per_bot.append({
+            "track": track, "arm_id": bid, "cash_balance": str(q2(cash_bal)),
+            "positions_count": len(pos_by_bot.get(bid, [])), "pending_orders_count": len(ord_by_bot.get(bid, [])),
+            "cash_updated": bool(c_upd), "positions_replaced": bool(p_rep),
+            "orders_expired": o_exp, "orders_inserted": o_ins,
+        })
+    return counts, per_bot
+
+
+def reconcile_legacy_shadow(
+    source_db: Path,
+    target_shadow_db: Path,
+    trade_date: Optional[str] = None,
+) -> ReconcileLegacyReport:
+    """Authoritatively reconcile shadow_arms, shadow_positions, and active orders from retired ashare_sim."""
+    src_path = Path(source_db).resolve()
+    tgt_path = Path(target_shadow_db).resolve()
+    if not src_path.exists():
+        raise FileNotFoundError(f"Source ashare_sim database not found: {src_path}")
+    if not tgt_path.exists():
+        raise FileNotFoundError(f"Target shadow database not found: {tgt_path}")
+
+    dt = normalize_date_str(trade_date) if trade_date else datetime.now(BJT).strftime("%Y-%m-%d")
+    prev_dt = _prev_day_iso(dt)
+    now_ts = _now_iso_bjt()
+    backup_path = _backup_sqlite_online(tgt_path)
+    bots, pos_by_bot, ord_by_bot = _load_legacy_reconcile_snapshot(src_path, dt)
+
+    dst = ShadowLedger(tgt_path)._connect(immediate=True)
+    try:
+        dst.execute("BEGIN IMMEDIATE;")
+        try:
+            counts, per_bot = _apply_reconcile_tx(dst, bots, pos_by_bot, ord_by_bot, prev_dt, dt, now_ts)
+            dst.execute("COMMIT;")
+        except Exception:
+            if dst.in_transaction:
+                dst.execute("ROLLBACK;")
+            raise
+    finally:
+        dst.close()
+
+    total_changes = sum(counts.values())
+    return ReconcileLegacyReport(
+        source_db=str(src_path),
+        target_db=str(tgt_path),
+        trade_date=dt,
+        backup_path=str(backup_path),
+        bots_reconciled=len(bots),
+        cash_updated=counts["cash_updated"],
+        positions_replaced=counts["positions_replaced"],
+        orders_expired=counts["orders_expired"],
+        orders_inserted=counts["orders_inserted"],
+        idempotent_noop=(total_changes == 0),
+        per_bot=per_bot,
     )

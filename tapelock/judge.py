@@ -22,21 +22,139 @@ from tapelock.sandbox import (
     BacktestResult,
     DEFAULT_STRESS_SCENARIOS,
 )
+from tapelock.rules import normalize_date_str
 from tapelock.universe import build_passive_null_weight_matrix
 
 BJT = timezone(timedelta(hours=8))
 EULER_GAMMA = 0.5772156649015329
 DEFAULT_EMBARGO_DAYS = 40
+DEFAULT_L2_TRAIN_MIN_DAYS = 252
+DEFAULT_L2_TEST_BLOCK_DAYS = 63
 DEFAULT_LOCKBOX_DAYS = 60
 DEFAULT_DSR_THRESHOLD = 0.95
-DEFAULT_PBO_THRESHOLD = 0.20
+DEFAULT_PBO_THRESHOLD = 0.50
+LEGACY_DSR_THRESHOLD = 0.95
+LEGACY_PBO_THRESHOLD = 0.20
+MIN_PBO_STRATEGIES = 4
+DEFAULT_PBO_BLOCKS = 8
 DEFAULT_COHORT_ALPHA = 0.05
 MAX_COHORT_CANDIDATES = 3
 DEFAULT_DEMOTE_ALPHA = 0.01
+DEFAULT_L3_EPROCESS_ALPHA = 0.01
+L3_GATE_MODE_LEGACY = "legacy_dsr_lcb"
+L3_GATE_MODE_EPROCESS = "e_process_single_benchmark_v1"
+L3_STATUS_PASSED = "PASSED"
+L3_STATUS_REJECTED = "REJECTED"
+L3_STATUS_NO_TRADES = "NO_TRADES"
+L3_STATUS_INFEASIBLE_AT_TRACK_B = "INFEASIBLE_AT_TRACK_B"
+L3_STATUS_MISSING_EVIDENCE = "MISSING_EVIDENCE"
+# Wave 5: a moving-block bootstrap needs >= 3-day blocks to preserve serial dependence.
+MIN_BOOTSTRAP_BLOCK_LENGTH = 3
+# Wave 5: Bonferroni/alpha-spending across repeated challenger promotion checks per track.
+DEFAULT_CHALLENGER_ALPHA_BASE = 0.05
+# Single authoritative trial ledger location; nothing may implicitly fall back to shadow.db.
+DEFAULT_LEDGER_DB = Path(r"D:\Orca\tapelock\data\trial_ledger.db")
 BOOTSTRAP_BOT_WEEKLY_CAP = 2
 BOOTSTRAP_GLOBAL_WEEKLY_CAP = 6
 STEADY_BOT_WEEKLY_CAP = 1
 STEADY_GLOBAL_WEEKLY_CAP = 3
+
+
+def verdict_passes_thresholds(
+    *,
+    promoted: bool,
+    j_pi: float,
+    dsr: float,
+    pbo: Optional[float],
+    require_pbo: bool = False,
+    dsr_threshold: float = DEFAULT_DSR_THRESHOLD,
+    pbo_threshold: float = DEFAULT_PBO_THRESHOLD,
+) -> bool:
+    """Single threshold authority shared by judge receipts and refiner promotion gates.
+
+    - j_pi must be strictly positive
+    - DSR must clear ``dsr_threshold`` (default 0.95, inclusive >=)
+    - PBO must be finite and <= ``pbo_threshold`` (default 0.50); a missing PBO fails closed
+      whenever ``require_pbo`` is set
+    """
+    if not promoted or not (float(j_pi) > 0.0) or not (float(dsr) >= float(dsr_threshold)):
+        return False
+    if pbo is None:
+        return not bool(require_pbo)
+    return bool(math.isfinite(float(pbo)) and float(pbo) <= float(pbo_threshold))
+
+
+def legacy_verdict_passes_thresholds(
+    *,
+    promoted: bool,
+    j_pi: float,
+    dsr: float,
+    pbo: Optional[float],
+    require_pbo: bool = False,
+    dsr_threshold: float = LEGACY_DSR_THRESHOLD,
+    pbo_threshold: float = LEGACY_PBO_THRESHOLD,
+) -> bool:
+    """Original pre-e-process DSR/LCB semantics: strict DSR > 0.95 and PBO <= 0.20."""
+    if not promoted or not (float(j_pi) > 0.0) or not (float(dsr) > float(dsr_threshold)):
+        return False
+    if pbo is None:
+        return not bool(require_pbo)
+    return bool(math.isfinite(float(pbo)) and float(pbo) <= float(pbo_threshold))
+
+
+def _is_hex_sha256(val: Any) -> bool:
+    s = str(val or "").strip().lower()
+    return len(s) == 64 and all(ch in "0123456789abcdef" for ch in s)
+
+
+def _positive_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    return num if num >= 1 else None
+
+
+def _finite_nonneg_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if (math.isfinite(num) and num >= 0.0) else None
+
+
+def _validate_eprocess_bounds(ep: Mapping[str, Any], alpha: float, threshold: float, d_val: int) -> bool:
+    expected_t = e_process_threshold(1, d_val, alpha)
+    if not math.isclose(alpha, DEFAULT_L3_EPROCESS_ALPHA, rel_tol=0.0, abs_tol=1e-12):
+        return False
+    if not math.isclose(threshold, expected_t, rel_tol=1e-9, abs_tol=1e-9):
+        return False
+    e_val = _finite_nonneg_float(ep.get("e_value"))
+    max_e = _finite_nonneg_float(ep.get("max_e_value"))
+    if e_val is None or max_e is None:
+        return False
+    return (e_val <= max_e + 1e-12) and (max_e < threshold)
+
+
+def validate_eprocess_evidence(ep: Any) -> bool:
+    """Validate single-benchmark L3 e-process contract and finite consistent trajectory."""
+    if not isinstance(ep, Mapping):
+        return False
+    if ep.get("demote") is not False or ep.get("triggered") is not False or ep.get("trigger_index") is not None:
+        return False
+    streams = ep.get("streams")
+    if not isinstance(streams, (list, tuple)) or list(streams) != ["vs_benchmark"]:
+        return False
+    d_val = _positive_int(ep.get("d"))
+    alpha = _finite_nonneg_float(ep.get("alpha"))
+    threshold = _finite_nonneg_float(ep.get("threshold"))
+    if d_val != 1 or alpha is None or threshold is None:
+        return False
+    return _validate_eprocess_bounds(ep, alpha, threshold, d_val)
 
 
 class LockboxAlreadyBurnedError(RuntimeError):
@@ -249,6 +367,51 @@ def compute_cscv_pbo(
     )
 
 
+def _deduplicate_strategy_columns(mat: np.ndarray) -> np.ndarray:
+    """Keep only distinct finite strategy return columns (exact/allclose dedup)."""
+    kept: List[np.ndarray] = []
+    for j in range(mat.shape[1]):
+        col = mat[:, j]
+        if not any(np.allclose(col, prev) for prev in kept):
+            kept.append(col)
+    if not kept:
+        return np.zeros((mat.shape[0], 0), dtype=np.float64)
+    return np.column_stack(kept)
+
+
+def compute_eligible_pbo(
+    returns_matrix: Optional[np.ndarray],
+    *,
+    n_blocks: int = DEFAULT_PBO_BLOCKS,
+    min_strategies: int = MIN_PBO_STRATEGIES,
+) -> Optional[CSCVResult]:
+    """Compute CSCV/PBO only when >= min_strategies distinct real series and >= n_blocks nonempty blocks exist.
+
+    Returns None (non-veto) when the matrix is missing, has fewer than ``min_strategies``
+    distinct non-constant strategies, or has fewer than ``n_blocks`` samples (cannot form
+    ``n_blocks`` nonempty blocks without shrinking). Non-finite values raise ValueError.
+    """
+    if returns_matrix is None:
+        return None
+    mat = _validate_finite_array(returns_matrix, "returns_matrix", ndim=2, min_len=1)
+    s_blocks = int(n_blocks)
+    if s_blocks < 4 or s_blocks % 2 != 0:
+        raise ValueError(f"n_blocks must be an even integer >= 4, got {n_blocks}")
+    if mat.shape[0] < s_blocks:
+        return None
+    block_len = mat.shape[0] // s_blocks
+    if block_len < 1:
+        return None
+    trimmed = mat[-(block_len * s_blocks) :, :]
+    non_const = [j for j in range(trimmed.shape[1]) if float(np.std(trimmed[:, j])) > 1e-12]
+    if len(non_const) < int(min_strategies):
+        return None
+    dedup = _deduplicate_strategy_columns(trimmed[:, non_const])
+    if dedup.shape[1] < int(min_strategies):
+        return None
+    return compute_cscv_pbo(dedup, n_blocks=s_blocks)
+
+
 def _sample_moments(r: np.ndarray) -> Tuple[float, float, float]:
     mu, sd = float(np.mean(r)), float(np.std(r, ddof=1))
     if sd <= 1e-12:
@@ -314,10 +477,14 @@ def _simultaneous_block_bootstrap_lcb(
     mat = _validate_finite_array(uplift_matrix, "uplift_matrix", ndim=2, min_len=1)  # CHANGED
     t_len, m_cnt = mat.shape
     mu_hat = np.mean(mat, axis=0)
-    if t_len <= 1 or m_cnt == 0:
+    if m_cnt == 0:
         return mu_hat, mu_hat, np.zeros_like(mu_hat)
+    # Fail-closed: fewer than 3 paired sessions cannot identify a dispersion, so the
+    # mean must never be reported as a lower confidence bound (it would promote on noise).
+    if t_len < 3:
+        return np.minimum(mu_hat, 0.0), mu_hat, np.zeros_like(mu_hat)
 
-    blk = max(1, min(int(block_length), max(1, t_len // 3)))
+    blk = max(MIN_BOOTSTRAP_BLOCK_LENGTH, min(int(block_length), max(1, t_len // 3)))
     n_blk = int(math.ceil(t_len / float(blk)))
     rng = np.random.default_rng(seed)
 
@@ -329,13 +496,21 @@ def _simultaneous_block_bootstrap_lcb(
         boot_means[b] = np.mean(uplift_matrix[idx], axis=0)
 
     se_hat = np.std(boot_means, axis=0, ddof=1)
+    degenerate = se_hat <= 1e-12
+    if np.any(degenerate):
+        # Bootstrap dispersion collapsed (e.g. perfectly periodic blocks). Fall back to the
+        # analytic standard error so a raw mu_hat is never reported as a lower confidence bound.
+        sample_se = np.std(mat, axis=0, ddof=1) / math.sqrt(float(t_len))
+        se_hat = np.where(degenerate, sample_se, se_hat)
     active = se_hat > 1e-12
+    fail_closed = np.minimum(mu_hat, 0.0)
     if not np.any(active):
-        return mu_hat.copy(), mu_hat, se_hat
+        # Zero-dispersion uplift: fail closed instead of echoing the raw mean as LCB.
+        return fail_closed, mu_hat, se_hat
 
     max_t = np.max((boot_means[:, active] - mu_hat[None, active]) / se_hat[None, active], axis=1)
     q_sim = float(np.quantile(max_t, 1.0 - float(alpha)))
-    lcb = np.where(active, mu_hat - q_sim * se_hat, mu_hat)
+    lcb = np.where(active, mu_hat - q_sim * se_hat, fail_closed)
     return lcb, mu_hat, se_hat
 
 
@@ -357,28 +532,45 @@ class JudgeVerdict:
     leakage_violations: List[str] = field(default_factory=list)
     constraint_violations: List[str] = field(default_factory=list)
     reject_reasons: List[str] = field(default_factory=list)
+    require_pbo: bool = False
+    gate_mode: str = L3_GATE_MODE_LEGACY
+    status: str = ""
+    burnable: bool = True
+    e_process: Optional[Dict[str, Any]] = None
+    track: str = ""
+    source_sha256: str = ""
+    lockbox_start: str = ""
+    lockbox_end: str = ""
+    round_trips: Optional[int] = None
 
     def to_json(self) -> str:
-        return json.dumps(
-            {
-                "candidate_id": self.candidate_id,
-                "strategy_family": self.strategy_family,
-                "feature_mode": self.feature_mode,
-                "j_pi": self.j_pi,
-                "dsr": self.dsr,
-                "sample_sr": self.sample_sr,
-                "pbo": self.pbo,
-                "n_trials": self.n_trials,
-                "promoted": self.promoted,
-                "pairwise_lcb": self.pairwise_lcb,
-                "pairwise_mean": self.pairwise_mean,
-                "leakage_violations": self.leakage_violations,
-                "constraint_violations": self.constraint_violations,
-                "reject_reasons": self.reject_reasons,
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        )
+        payload: Dict[str, Any] = {
+            "candidate_id": self.candidate_id,
+            "strategy_family": self.strategy_family,
+            "feature_mode": self.feature_mode,
+            "j_pi": self.j_pi,
+            "dsr": self.dsr,
+            "sample_sr": self.sample_sr,
+            "pbo": self.pbo,
+            "n_trials": self.n_trials,
+            "promoted": self.promoted,
+            "pairwise_lcb": self.pairwise_lcb,
+            "pairwise_mean": self.pairwise_mean,
+            "leakage_violations": self.leakage_violations,
+            "constraint_violations": self.constraint_violations,
+            "reject_reasons": self.reject_reasons,
+            "require_pbo": self.require_pbo,
+            "gate_mode": self.gate_mode,
+            "status": self.status,
+            "burnable": self.burnable,
+            "e_process": self.e_process,
+            "track": self.track,
+            "source_sha256": self.source_sha256,
+            "lockbox_start": self.lockbox_start,
+            "lockbox_end": self.lockbox_end,
+            "round_trips": self.round_trips,
+        }
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
 
 def _build_uplift_matrix(
@@ -430,7 +622,7 @@ def _collect_reject_reasons(
     )
     checks = (
         (not (j_pi > 0.0), f"J(pi)={j_pi:.6f} <= 0"),
-        (not (min_dsr > dsr_threshold), f"DSR={min_dsr:.4f} <= threshold={dsr_threshold:.4f}"),
+        (not (min_dsr >= dsr_threshold), f"DSR={min_dsr:.4f} < threshold={dsr_threshold:.4f}"),
         (pbo_failed, pbo_msg),
         (bool(leak_list), f"Leakage violations: {list(leak_list)}"),
         (bool(const_list), f"Constraint violations: {list(const_list)}"),
@@ -452,12 +644,8 @@ def _validate_eval_scenarios(
 
 
 def _compute_optional_pbo(peer_returns_matrix: Optional[np.ndarray], pbo_blocks: int) -> Optional[float]:
-    if peer_returns_matrix is None:
-        return None
-    peer_mat = _validate_finite_array(peer_returns_matrix, "peer_returns_matrix", ndim=2, min_len=4)  # CHANGED
-    if peer_mat.shape[1] >= 2:  # CHANGED
-        return compute_cscv_pbo(peer_mat, n_blocks=pbo_blocks).pbo
-    return None
+    res = compute_eligible_pbo(peer_returns_matrix, n_blocks=pbo_blocks, min_strategies=MIN_PBO_STRATEGIES)
+    return res.pbo if res is not None else None
 
 
 def evaluate_candidate(
@@ -514,6 +702,7 @@ def evaluate_candidate(
         pairwise_lcb={k: float(v) for k, v in zip(pair_keys, lcb_vec)},
         pairwise_mean={k: float(v) for k, v in zip(pair_keys, mean_vec)},
         leakage_violations=leak_list, constraint_violations=const_list, reject_reasons=reject_reasons,
+        require_pbo=bool(require_pbo),
     )
 
 
@@ -730,6 +919,120 @@ BEFORE DELETE ON track_incumbent_states
 BEGIN
     SELECT RAISE(ABORT, 'TrialLedger is append-only: DELETE forbidden on track_incumbent_states');
 END;
+
+-- Wave 5: immutable log of every S1 translation attempt and its decision-time opportunity set.
+-- Nothing may be screened out before it lands here (zero pre-ledger screening / hidden trials).
+CREATE TABLE IF NOT EXISTS decision_opportunity_sets (
+    set_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_date TEXT NOT NULL,
+    track TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    candidate_id TEXT NOT NULL DEFAULT '',
+    rule_id TEXT NOT NULL DEFAULT '',
+    rule_text TEXT NOT NULL DEFAULT '',
+    logic_type TEXT NOT NULL DEFAULT 'SEMANTIC',
+    opportunity_set_json TEXT NOT NULL DEFAULT '{}',
+    outcome TEXT NOT NULL DEFAULT 'RECORDED',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS forbid_decision_opportunity_sets_update
+BEFORE UPDATE ON decision_opportunity_sets
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger is append-only: UPDATE forbidden on decision_opportunity_sets');
+END;
+CREATE TRIGGER IF NOT EXISTS forbid_decision_opportunity_sets_delete
+BEFORE DELETE ON decision_opportunity_sets
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger is append-only: DELETE forbidden on decision_opportunity_sets');
+END;
+
+-- Wave 5: fixed-look / alpha-spending ledger for repeated challenger promotion checks.
+CREATE TABLE IF NOT EXISTS challenger_promotion_checks (
+    check_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track TEXT NOT NULL,
+    candidate_id TEXT NOT NULL DEFAULT '',
+    alpha_base REAL NOT NULL,
+    alpha_k REAL NOT NULL,
+    look_index INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS forbid_challenger_promotion_checks_update
+BEFORE UPDATE ON challenger_promotion_checks
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger is append-only: UPDATE forbidden on challenger_promotion_checks');
+END;
+CREATE TRIGGER IF NOT EXISTS forbid_challenger_promotion_checks_delete
+BEFORE DELETE ON challenger_promotion_checks
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger is append-only: DELETE forbidden on challenger_promotion_checks');
+END;
+
+-- Approved L3 receipt binding: (strategy_family, track, source_sha256, lockbox_start, lockbox_end).
+CREATE TABLE IF NOT EXISTS l3_receipt_bindings (
+    binding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cohort_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    strategy_family TEXT NOT NULL,
+    track TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    policy_hash TEXT NOT NULL,
+    lockbox_start TEXT NOT NULL,
+    lockbox_end TEXT NOT NULL,
+    lockbox_days INTEGER NOT NULL,
+    gate_mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    e_value REAL,
+    max_e_value REAL,
+    threshold REAL,
+    alpha REAL,
+    passed INTEGER NOT NULL,
+    verdict_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (strategy_family, track, source_sha256, lockbox_start, lockbox_end)
+);
+CREATE TRIGGER IF NOT EXISTS forbid_l3_receipt_bindings_update
+BEFORE UPDATE ON l3_receipt_bindings
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger is append-only: UPDATE forbidden on l3_receipt_bindings');
+END;
+CREATE TRIGGER IF NOT EXISTS forbid_l3_receipt_bindings_delete
+BEFORE DELETE ON l3_receipt_bindings
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger is append-only: DELETE forbidden on l3_receipt_bindings');
+END;
+CREATE TRIGGER IF NOT EXISTS forbid_l3_binding_duplicate_family_track
+BEFORE INSERT ON l3_receipt_bindings
+WHEN EXISTS (
+    SELECT 1 FROM l3_receipt_bindings
+    WHERE strategy_family = NEW.strategy_family AND track = NEW.track
+)
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger one-shot violation: (strategy_family, track) already bound');
+END;
+
+-- Durable atomic one-shot claim per (strategy_family, track) across disjoint windows and revisions.
+CREATE TABLE IF NOT EXISTS family_track_claims (
+    strategy_family TEXT NOT NULL,
+    track TEXT NOT NULL,
+    cohort_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    lockbox_start TEXT NOT NULL,
+    lockbox_end TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    PRIMARY KEY (strategy_family, track)
+);
+CREATE TRIGGER IF NOT EXISTS forbid_family_track_claims_update
+BEFORE UPDATE ON family_track_claims
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger is append-only: UPDATE forbidden on family_track_claims');
+END;
+CREATE TRIGGER IF NOT EXISTS forbid_family_track_claims_delete
+BEFORE DELETE ON family_track_claims
+BEGIN
+    SELECT RAISE(ABORT, 'TrialLedger is append-only: DELETE forbidden on family_track_claims');
+END;
 """
 
 
@@ -862,6 +1165,26 @@ class TrialLedger:
             ).fetchone()
             return (claimed is not None) or (burned is not None)
 
+    def is_family_track_burned(self, strategy_family: str, track: str) -> bool:
+        """Return True if this strategy_family or (strategy_family, track) has already claimed/consumed a lockbox."""
+        fam = str(strategy_family or "").strip()
+        tr = str(track or "A").strip().upper()
+        with closing(self._connect()) as conn:
+            legacy = conn.execute(
+                "SELECT 1 FROM lockbox_claims WHERE strategy_family = ? "
+                "UNION ALL SELECT 1 FROM lockbox_burns WHERE strategy_family = ?",
+                (fam, fam),
+            ).fetchone()
+            claimed = conn.execute(
+                "SELECT 1 FROM family_track_claims WHERE strategy_family = ? AND track = ? LIMIT 1",
+                (fam, tr),
+            ).fetchone()
+            bound = conn.execute(
+                "SELECT 1 FROM l3_receipt_bindings WHERE strategy_family = ? AND track = ? LIMIT 1",
+                (fam, tr),
+            ).fetchone()
+            return (legacy is not None) or (claimed is not None) or (bound is not None)
+
     def is_candidate_burned(self, candidate_id: str) -> bool:
         with closing(self._connect()) as conn:
             burned = conn.execute(
@@ -874,6 +1197,49 @@ class TrialLedger:
                 "SELECT 1 FROM cohort_receipts WHERE candidate_id = ?", (str(candidate_id),)
             ).fetchone()
             return (burned is not None) or (trial is not None) or (receipt is not None)
+
+    # (lockbox window, error class, human label) checked before any blind window is consumed.
+    _LOCKBOX_WINDOW_GUARDS: Tuple[Tuple[str, str, type], ...] = (
+        (
+            "SELECT cohort_id AS ref, lockbox_start, lockbox_end FROM cohort_seals "
+            "WHERE lockbox_start <= ? AND lockbox_end >= ? LIMIT 1",
+            "sealed cohort", CohortAlreadyConsumedError,
+        ),
+        (
+            "SELECT cohort_id AS ref, lockbox_start, lockbox_end FROM cohort_consumptions "
+            "WHERE lockbox_start <= ? AND lockbox_end >= ? LIMIT 1",
+            "consumed cohort", CohortAlreadyConsumedError,
+        ),
+        (
+            "SELECT strategy_family AS ref, lockbox_start, lockbox_end FROM lockbox_burns "
+            "WHERE lockbox_start <= ? AND lockbox_end >= ? LIMIT 1",
+            "burned lockbox", LockboxAlreadyBurnedError,
+        ),
+        (
+            "SELECT cohort_id AS ref, lockbox_start, lockbox_end FROM l3_receipt_bindings "
+            "WHERE lockbox_start <= ? AND lockbox_end >= ? LIMIT 1",
+            "bound L3 receipt", CohortAlreadyConsumedError,
+        ),
+        (
+            "SELECT cohort_id AS ref, lockbox_start, lockbox_end FROM family_track_claims "
+            "WHERE lockbox_start <= ? AND lockbox_end >= ? LIMIT 1",
+            "claimed family/track lockbox", CohortAlreadyConsumedError,
+        ),
+    )
+
+    @classmethod
+    def _assert_window_unused_tx(
+        cls, conn: sqlite3.Connection, lockbox_start: str, lockbox_end: str
+    ) -> None:
+        """Refuse a lockbox window already sealed, consumed or burned by either API (Bug #11b)."""
+        params = (str(lockbox_end), str(lockbox_start))
+        for sql, label, exc_cls in cls._LOCKBOX_WINDOW_GUARDS:
+            row = conn.execute(sql, params).fetchone()
+            if row is not None:
+                raise exc_cls(
+                    f"Lockbox window [{lockbox_start}, {lockbox_end}] overlaps already {label} "
+                    f"{row['ref']!r} [{row['lockbox_start']}, {row['lockbox_end']}]"
+                )
 
     def _claim_lockbox_atomic(
         self,
@@ -888,16 +1254,7 @@ class TrialLedger:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 if lockbox_start and lockbox_end:
-                    overlap = conn.execute(
-                        "SELECT cohort_id, lockbox_start, lockbox_end FROM cohort_seals "
-                        "WHERE lockbox_start <= ? AND lockbox_end >= ? LIMIT 1",
-                        (str(lockbox_end), str(lockbox_start)),
-                    ).fetchone()
-                    if overlap is not None:
-                        raise CohortAlreadyConsumedError(
-                            f"Lockbox window [{lockbox_start}, {lockbox_end}] overlaps sealed cohort "
-                            f"{overlap['cohort_id']!r} [{overlap['lockbox_start']}, {overlap['lockbox_end']}]"
-                        )
+                    self._assert_window_unused_tx(conn, str(lockbox_start), str(lockbox_end))
                 existing = conn.execute(
                     "SELECT 1 FROM lockbox_claims WHERE strategy_family = ? "
                     "UNION ALL SELECT 1 FROM lockbox_burns WHERE strategy_family = ?",
@@ -982,7 +1339,15 @@ class TrialLedger:
         cid, tr, phash = cls._unpack_cohort_tuple(item)
         if not cid or not phash or tr not in ("A", "B"):
             raise CohortSealError(f"Invalid candidate spec (requires candidate_id, track in A/B, policy_hash): {item!r}")
-        return {"candidate_id": cid, "track": tr, "policy_hash": phash}
+        spec: Dict[str, str] = {"candidate_id": cid, "track": tr, "policy_hash": phash}
+        if isinstance(item, Mapping):
+            fam = str(item.get("strategy_family") or "").strip()
+            sha = str(item.get("source_sha256") or "").strip().lower()
+            if fam:
+                spec["strategy_family"] = fam
+            if sha:
+                spec["source_sha256"] = sha
+        return spec
 
     @classmethod
     def _normalize_cohort_specs(cls, candidate_specs: Sequence[Any]) -> List[Dict[str, str]]:
@@ -1000,8 +1365,18 @@ class TrialLedger:
         return specs
 
     @staticmethod
+    def _check_seal_dates(dates: List[str], min_lockbox_days: int, req_exact: Optional[int]) -> None:
+        if req_exact is not None and len(dates) != int(req_exact):
+            raise CohortSealError(f"New-mode blind lockbox requires exactly {int(req_exact)} trading sessions, got {len(dates)}")
+        if len(dates) < int(min_lockbox_days) or int(min_lockbox_days) < DEFAULT_LOCKBOX_DAYS:
+            raise CohortSealError(f"Cohort blind lockbox requires >= {DEFAULT_LOCKBOX_DAYS} sessions, got {len(dates)}")
+        if dates != sorted(dates) or len(set(dates)) != len(dates):
+            raise CohortSealError("lockbox_dates must be strictly increasing unique trading dates")
+
+    @staticmethod
     def _validate_seal_inputs(
-        cohort_id: str, lockbox_dates: Sequence[str], purged_embargo_days: int, min_lockbox_days: int
+        cohort_id: str, lockbox_dates: Sequence[str], purged_embargo_days: int, min_lockbox_days: int,
+        *, gate_mode: str = L3_GATE_MODE_LEGACY, exact_lockbox_days: Optional[int] = None,
     ) -> Tuple[str, List[str]]:
         cid_clean = str(cohort_id or "").strip()
         if not cid_clean:
@@ -1009,11 +1384,47 @@ class TrialLedger:
         if int(purged_embargo_days) < DEFAULT_EMBARGO_DAYS:
             raise CohortSealError(f"purged_embargo_days must be >= {DEFAULT_EMBARGO_DAYS}, got {purged_embargo_days}")
         dates = [str(d) for d in lockbox_dates]
-        if len(dates) < int(min_lockbox_days) or int(min_lockbox_days) < DEFAULT_LOCKBOX_DAYS:
-            raise CohortSealError(f"Cohort blind lockbox requires >= {DEFAULT_LOCKBOX_DAYS} sessions, got {len(dates)}")
-        if dates != sorted(dates) or len(set(dates)) != len(dates):
-            raise CohortSealError("lockbox_dates must be strictly increasing unique trading dates")
+        req_exact = exact_lockbox_days
+        if req_exact is None and gate_mode == L3_GATE_MODE_EPROCESS:
+            req_exact = DEFAULT_LOCKBOX_DAYS
+        TrialLedger._check_seal_dates(dates, min_lockbox_days, req_exact)
         return cid_clean, dates
+
+    @staticmethod
+    def _claim_family_track_tx(
+        conn: sqlite3.Connection, cid_clean: str, spec: Mapping[str, str],
+        lb_start: str, lb_end: str, sealed_at: str,
+    ) -> None:
+        fam = str(spec.get("strategy_family") or "").strip()
+        if not fam:
+            return
+        tr = str(spec["track"]).upper()
+        legacy = conn.execute(
+            "SELECT 1 FROM lockbox_claims WHERE strategy_family = ? "
+            "UNION ALL SELECT 1 FROM lockbox_burns WHERE strategy_family = ?",
+            (fam, fam),
+        ).fetchone()
+        if legacy is not None:
+            raise LockboxAlreadyBurnedError(f"Blind Lockbox already burned for strategy_family={fam!r}")
+        existing = conn.execute(
+            "SELECT cohort_id, lockbox_start, lockbox_end FROM family_track_claims WHERE strategy_family = ? AND track = ? "
+            "UNION ALL SELECT cohort_id, lockbox_start, lockbox_end FROM l3_receipt_bindings WHERE strategy_family = ? AND track = ? LIMIT 1",
+            (fam, tr, fam, tr),
+        ).fetchone()
+        if existing is not None:
+            raise CohortAlreadyConsumedError(
+                f"One-shot lockbox already claimed/bound for ({fam!r}, {tr!r}) by {existing['cohort_id']!r} "
+                f"[{existing['lockbox_start']}, {existing['lockbox_end']}]"
+            )
+        conn.execute(
+            """
+            INSERT INTO family_track_claims (
+                strategy_family, track, cohort_id, candidate_id, source_sha256,
+                lockbox_start, lockbox_end, claimed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (fam, tr, cid_clean, str(spec["candidate_id"]), str(spec.get("source_sha256") or ""), lb_start, lb_end, sealed_at),
+        )
 
     @staticmethod
     def _insert_cohort_seal_tx(
@@ -1032,11 +1443,14 @@ class TrialLedger:
                 f"Lockbox window [{lb_start}, {lb_end}] overlaps already sealed cohort "
                 f"{overlap['cohort_id']!r} [{overlap['lockbox_start']}, {overlap['lockbox_end']}]"
             )
+        TrialLedger._assert_window_unused_tx(conn, lb_start, lb_end)
+        sealed_at = _now_iso_bjt()
+        for spec in norm_specs:
+            TrialLedger._claim_family_track_tx(conn, cid_clean, spec, lb_start, lb_end, sealed_at)
         cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM cohort_seals").fetchone()
         cohort_index = int(cnt_row["cnt"] if cnt_row is not None else 0) + 1
         cohort_alpha = DEFAULT_COHORT_ALPHA / float(cohort_index * (cohort_index + 1))
         cand_alpha = cohort_alpha / float(len(norm_specs))
-        sealed_at = _now_iso_bjt()
         conn.execute(
             """
             INSERT INTO cohort_seals (
@@ -1061,9 +1475,14 @@ class TrialLedger:
         track: str = "MIXED",
         purged_embargo_days: int = DEFAULT_EMBARGO_DAYS,
         min_lockbox_days: int = DEFAULT_LOCKBOX_DAYS,
+        gate_mode: str = L3_GATE_MODE_LEGACY,
+        exact_lockbox_days: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Freeze <= 3 candidate-track specs before opening an unexposed >=60d purged lockbox tail."""
-        cid_clean, dates = self._validate_seal_inputs(cohort_id, lockbox_dates, purged_embargo_days, min_lockbox_days)
+        """Freeze <= 3 candidate-track specs before opening an unexposed purged lockbox tail."""
+        cid_clean, dates = self._validate_seal_inputs(
+            cohort_id, lockbox_dates, purged_embargo_days, min_lockbox_days,
+            gate_mode=gate_mode, exact_lockbox_days=exact_lockbox_days,
+        )
         norm_specs = self._normalize_cohort_specs(candidate_specs)
         tracks_set = {s["track"] for s in norm_specs}
         eff_track = next(iter(tracks_set)) if len(tracks_set) == 1 else str(track or "MIXED").upper()
@@ -1132,17 +1551,157 @@ class TrialLedger:
             conn.close()
 
     @staticmethod
+    def _receipt_pbo_ok(v: JudgeVerdict) -> bool:
+        """A missing PBO fails closed whenever the verdict required peer-based PBO."""
+        if v.pbo is None:
+            return not bool(v.require_pbo)
+        return math.isfinite(float(v.pbo)) and float(v.pbo) <= LEGACY_PBO_THRESHOLD
+
+    @staticmethod
+    def _has_valid_eprocess_payload(ep: Any) -> bool:
+        return validate_eprocess_evidence(ep)
+
+    @staticmethod
+    def _matches_optional_spec(fam: str, sha: str, spec: Optional[Mapping[str, Any]]) -> bool:
+        if not spec:
+            return True
+        exp_fam = str(spec.get("strategy_family") or "").strip()
+        exp_sha = str(spec.get("source_sha256") or "").strip().lower()
+        fam_ok = not exp_fam or fam == exp_fam
+        sha_ok = not exp_sha or sha == exp_sha
+        return fam_ok and sha_ok
+
+    @staticmethod
+    def _seal_window_matches(v: JudgeVerdict, seal_info: Mapping[str, Any]) -> bool:
+        return (
+            str(v.lockbox_start or "") == str(seal_info["lockbox_start"])
+            and str(v.lockbox_end or "") == str(seal_info["lockbox_end"])
+            and int(seal_info["lockbox_days"]) == DEFAULT_LOCKBOX_DAYS
+        )
+
+    @staticmethod
+    def _spec_identity_matches(
+        v: JudgeVerdict, cid: str, tr: str, seal_info: Mapping[str, Any], spec: Optional[Mapping[str, Any]],
+    ) -> bool:
+        fam, sha = str(v.strategy_family or "").strip(), str(v.source_sha256 or "").strip().lower()
+        core_ok = (
+            bool(fam) and _is_hex_sha256(sha)
+            and str(v.candidate_id or "") == str(cid)
+            and str(v.track or "").upper() == str(tr).upper()
+        )
+        return core_ok and TrialLedger._seal_window_matches(v, seal_info) and TrialLedger._matches_optional_spec(fam, sha, spec)
+
+    @staticmethod
+    def _eprocess_verdict_passes(
+        v: JudgeVerdict,
+        *,
+        cid: str = "",
+        tr: str = "",
+        seal_info: Optional[Mapping[str, Any]] = None,
+        spec: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """Fail-closed validation for a new-version single-benchmark L3 e-process verdict."""
+        flags_ok = (
+            v.gate_mode == L3_GATE_MODE_EPROCESS and v.promoted and v.burnable
+            and v.status == L3_STATUS_PASSED and not v.leakage_violations
+            and not v.constraint_violations and _positive_int(v.round_trips) is not None
+        )
+        if not flags_ok or not validate_eprocess_evidence(v.e_process):
+            return False
+        if seal_info is not None:
+            return TrialLedger._spec_identity_matches(v, cid, tr, seal_info, spec)
+        return all((str(v.strategy_family).strip(), str(v.track).strip(), _is_hex_sha256(v.source_sha256)))
+
+    @staticmethod
+    def _opt_float(val: Any) -> Optional[float]:
+        return float(val) if val is not None else None
+
+    @staticmethod
+    def _ensure_binding_claim_tx(
+        conn: sqlite3.Connection, cohort_id: str, fam: str, tr: str,
+        cid: str, src_sha: str, lb_start: str, lb_end: str, consumed_at: str,
+    ) -> None:
+        claim = conn.execute(
+            "SELECT cohort_id FROM family_track_claims WHERE strategy_family = ? AND track = ?",
+            (fam, tr),
+        ).fetchone()
+        if claim is not None and str(claim["cohort_id"]) != cohort_id:
+            raise CohortAlreadyConsumedError(f"One-shot lockbox already claimed for ({fam!r}, {tr!r}) by {claim['cohort_id']!r}")
+        if claim is None:
+            conn.execute(
+                """
+                INSERT INTO family_track_claims (
+                    strategy_family, track, cohort_id, candidate_id, source_sha256,
+                    lockbox_start, lockbox_end, claimed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (fam, tr, cohort_id, cid, src_sha, lb_start, lb_end, consumed_at),
+            )
+
+    @staticmethod
+    def _binding_status_str(v: JudgeVerdict, passed: bool) -> str:
+        return str(v.status or (L3_STATUS_PASSED if passed else L3_STATUS_REJECTED))
+
+    @staticmethod
+    def _write_l3_binding_tx(
+        conn: sqlite3.Connection, cohort_id: str, cid: str, tr: str, phash: str,
+        seal_info: Mapping[str, Any], v: JudgeVerdict, consumed_at: str, passed: bool,
+    ) -> None:
+        fam, src_sha = str(v.strategy_family or "").strip(), str(v.source_sha256 or "").strip().lower()
+        if v.gate_mode != L3_GATE_MODE_EPROCESS or not fam or not src_sha:
+            return
+        lb_start, lb_end = str(seal_info["lockbox_start"]), str(seal_info["lockbox_end"])
+        lb_days = int(seal_info["lockbox_days"])
+        if lb_days != DEFAULT_LOCKBOX_DAYS:
+            raise CohortSealError(f"New-mode binding requires exactly {DEFAULT_LOCKBOX_DAYS} sessions, got {lb_days}")
+        TrialLedger._ensure_binding_claim_tx(conn, cohort_id, fam, tr, cid, src_sha, lb_start, lb_end, consumed_at)
+        ep = v.e_process if isinstance(v.e_process, Mapping) else {}
+        conn.execute(
+            """
+            INSERT INTO l3_receipt_bindings (
+                cohort_id, candidate_id, strategy_family, track, source_sha256, policy_hash,
+                lockbox_start, lockbox_end, lockbox_days, gate_mode, status,
+                e_value, max_e_value, threshold, alpha, passed, verdict_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cohort_id, cid, fam, tr, src_sha, phash, lb_start, lb_end, lb_days,
+                v.gate_mode, TrialLedger._binding_status_str(v, passed),
+                TrialLedger._opt_float(ep.get("e_value")), TrialLedger._opt_float(ep.get("max_e_value")),
+                TrialLedger._opt_float(ep.get("threshold")), TrialLedger._opt_float(ep.get("alpha")),
+                1 if passed else 0, v.to_json(), consumed_at,
+            ),
+        )
+
+    @staticmethod
+    def _score_cohort_receipt(
+        v: JudgeVerdict, cid: str, tr: str, seal_info: Mapping[str, Any],
+        spec: Optional[Mapping[str, Any]], cand_alpha: float,
+    ) -> Tuple[bool, float]:
+        if v.gate_mode == L3_GATE_MODE_EPROCESS:
+            passed = TrialLedger._eprocess_verdict_passes(v, cid=cid, tr=tr, seal_info=seal_info, spec=spec)
+            ep_alpha = _finite_nonneg_float(v.e_process.get("alpha")) if isinstance(v.e_process, Mapping) else None
+            return passed, (ep_alpha if (passed and ep_alpha is not None) else DEFAULT_L3_EPROCESS_ALPHA)
+        passed = TrialLedger._receipt_pbo_ok(v) and legacy_verdict_passes_thresholds(
+            promoted=bool(v.promoted), j_pi=float(v.j_pi), dsr=float(v.dsr), pbo=v.pbo,
+            require_pbo=bool(v.require_pbo),
+        )
+        return passed, cand_alpha
+
+    @staticmethod
     def _write_cohort_receipts_tx(
         conn: sqlite3.Connection, cohort_id: str, seal_info: Mapping[str, Any],
         expected_keys: set[Tuple[str, str, str]], verdicts: Mapping[Tuple[str, str, str], JudgeVerdict],
         consumed_at: str,
     ) -> List[Dict[str, Any]]:
         cand_alpha = float(seal_info["candidate_alpha"])
+        spec_map = {(s["candidate_id"], s["track"], s["policy_hash"]): s for s in (seal_info.get("specs") or ())}
         receipts: List[Dict[str, Any]] = []
         for cid, tr, phash in sorted(expected_keys):
             v = verdicts[(cid, tr, phash)]
-            pbo_ok = (v.pbo is None) or (math.isfinite(float(v.pbo)) and float(v.pbo) <= DEFAULT_PBO_THRESHOLD)
-            passed = bool(v.promoted and v.j_pi > 0.0 and v.dsr > DEFAULT_DSR_THRESHOLD and pbo_ok)
+            passed, eff_alpha = TrialLedger._score_cohort_receipt(
+                v, cid, tr, seal_info, spec_map.get((cid, tr, phash)), cand_alpha,
+            )
             conn.execute(
                 """
                 INSERT INTO cohort_receipts (
@@ -1150,12 +1709,14 @@ class TrialLedger:
                     alpha_budget, passed, verdict_json, consumed_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (cohort_id, cid, tr, phash, float(v.j_pi), float(v.dsr), v.pbo, cand_alpha, 1 if passed else 0, v.to_json(), consumed_at),
+                (cohort_id, cid, tr, phash, float(v.j_pi), float(v.dsr), v.pbo, eff_alpha, 1 if passed else 0, v.to_json(), consumed_at),
             )
+            TrialLedger._write_l3_binding_tx(conn, cohort_id, cid, tr, phash, seal_info, v, consumed_at, passed)
             receipts.append({
                 "cohort_id": cohort_id, "candidate_id": cid, "track": tr, "policy_hash": phash,
                 "j_pi": float(v.j_pi), "dsr": float(v.dsr), "pbo": v.pbo,
-                "alpha_budget": cand_alpha, "passed": passed, "consumed_at": consumed_at,
+                "alpha_budget": eff_alpha, "passed": passed, "gate_mode": v.gate_mode,
+                "status": TrialLedger._binding_status_str(v, passed), "consumed_at": consumed_at,
             })
         conn.execute(
             "INSERT INTO cohort_consumptions (cohort_id, lockbox_start, lockbox_end, results_json, consumed_at) VALUES (?, ?, ?, ?, ?)",
@@ -1192,12 +1753,129 @@ class TrialLedger:
             "candidate_alpha": float(seal_info["candidate_alpha"]), "receipts": receipts, "consumed_at": consumed_at,
         }
 
-    def has_sealed_cohort_pass(
-        self, candidate_id: str, track: str, policy_hash: str
+    @staticmethod
+    def _persisted_verdict_identity_ok(v: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+        pairs = (
+            ("candidate_id", "candidate_id", str),
+            ("strategy_family", "strategy_family", str),
+            ("track", "track", lambda x: str(x).upper()),
+            ("source_sha256", "source_sha256", lambda x: str(x).lower()),
+            ("lockbox_start", "lockbox_start", str),
+            ("lockbox_end", "lockbox_end", str),
+        )
+        return all(norm(v.get(vk) or "") == norm(row.get(rk) or "") for vk, rk, norm in pairs)
+
+    @staticmethod
+    def _persisted_row_header_ok(row: Mapping[str, Any]) -> bool:
+        return (
+            str(row.get("gate_mode") or "") == L3_GATE_MODE_EPROCESS
+            and str(row.get("status") or "") == L3_STATUS_PASSED
+            and int(row.get("passed") or 0) == 1
+            and int(row.get("lockbox_days") or 0) == DEFAULT_LOCKBOX_DAYS
+        )
+
+    @staticmethod
+    def _persisted_verdict_flags_ok(v: Mapping[str, Any]) -> bool:
+        return (
+            v.get("gate_mode") == L3_GATE_MODE_EPROCESS
+            and v.get("status") == L3_STATUS_PASSED
+            and v.get("promoted") is True
+            and v.get("burnable") is True
+            and not v.get("leakage_violations")
+            and not v.get("constraint_violations")
+            and _positive_int(v.get("round_trips")) is not None
+        )
+
+    @staticmethod
+    def _persisted_eprocess_row_valid(row: Mapping[str, Any]) -> bool:
+        if not TrialLedger._persisted_row_header_ok(row):
+            return False
+        v = _safe_json_mapping(row.get("verdict_json"))
+        return (
+            TrialLedger._persisted_verdict_flags_ok(v)
+            and validate_eprocess_evidence(v.get("e_process"))
+            and TrialLedger._persisted_verdict_identity_ok(v, row)
+        )
+
+    @staticmethod
+    def _bound_l3_filters(
+        fam: str, tr: str, sha: str,
+        candidate_id: Optional[str], lockbox_start: Optional[str], lockbox_end: Optional[str],
+    ) -> Tuple[str, Tuple[Any, ...]]:
+        clauses = [
+            "b.strategy_family = ?", "b.track = ?", "LOWER(b.source_sha256) = ?",
+            "b.gate_mode = ?", "b.status = ?", "b.passed = 1", "r.passed = 1",
+            "s.lockbox_days = ?", "c.lockbox_start = b.lockbox_start", "c.lockbox_end = b.lockbox_end",
+        ]
+        params: List[Any] = [fam, tr, sha, L3_GATE_MODE_EPROCESS, L3_STATUS_PASSED, DEFAULT_LOCKBOX_DAYS]
+        for col, val in (("b.candidate_id", candidate_id), ("b.lockbox_start", lockbox_start), ("b.lockbox_end", lockbox_end)):
+            if val is not None:
+                clauses.append(f"{col} = ?")
+                params.append(str(val))
+        return " AND ".join(clauses), tuple(params)
+
+    def has_bound_l3_pass(
+        self,
+        *,
+        strategy_family: str,
+        track: str,
+        source_sha256: str,
+        candidate_id: Optional[str] = None,
+        lockbox_start: Optional[str] = None,
+        lockbox_end: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Return the passing cohort receipt matching exact (candidate_id, track, policy_hash), or None."""
+        """Return a verified new-version passing L3 receipt binding matching (family, track, source_sha256, window)."""
+        fam, tr, sha = str(strategy_family or "").strip(), str(track or "A").strip().upper(), str(source_sha256 or "").strip().lower()
+        if not fam or not _is_hex_sha256(sha):
+            return None
+        where, params = self._bound_l3_filters(fam, tr, sha, candidate_id, lockbox_start, lockbox_end)
+        sql = (
+            "SELECT b.* FROM l3_receipt_bindings AS b "
+            "JOIN cohort_consumptions AS c ON c.cohort_id = b.cohort_id "
+            "JOIN cohort_seals AS s ON s.cohort_id = b.cohort_id "
+            "JOIN cohort_receipts AS r ON r.cohort_id = b.cohort_id "
+            "  AND r.candidate_id = b.candidate_id AND r.track = b.track AND r.policy_hash = b.policy_hash "
+            f"WHERE {where} ORDER BY b.binding_id DESC LIMIT 1"
+        )
+        with closing(self._connect()) as conn:
+            row = conn.execute(sql, params).fetchone()
+        out = dict(row) if row is not None else None
+        return out if (out is not None and self._persisted_eprocess_row_valid(out)) else None
+
+    def has_sealed_cohort_pass(
+        self, candidate_id: str, track: str, policy_hash: str, *, require_new_version: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the passing cohort receipt matching exact (candidate_id, track, policy_hash), or None.
+
+        Legacy receipts remain verifiable when ``require_new_version=False``. New approvals pass
+        ``require_new_version=True`` to require a verified bound ``e_process_single_benchmark_v1`` receipt.
+        """
         tr = str(track or "A").strip().upper()
         with closing(self._connect()) as conn:
+            if require_new_version:
+                row = conn.execute(
+                    """
+                    SELECT r.receipt_id, r.cohort_id, r.candidate_id, r.track, r.policy_hash,
+                           r.j_pi, r.dsr, r.pbo, r.alpha_budget, r.passed, r.consumed_at,
+                           c.lockbox_start, c.lockbox_end, s.lockbox_days, b.gate_mode, b.status,
+                           b.strategy_family, b.source_sha256, b.verdict_json
+                    FROM cohort_receipts AS r
+                    JOIN cohort_consumptions AS c ON c.cohort_id = r.cohort_id
+                    JOIN cohort_seals AS s ON s.cohort_id = r.cohort_id
+                    JOIN l3_receipt_bindings AS b
+                      ON b.cohort_id = r.cohort_id AND b.candidate_id = r.candidate_id
+                     AND b.track = r.track AND b.policy_hash = r.policy_hash
+                    WHERE r.candidate_id = ? AND r.track = ? AND r.policy_hash = ?
+                      AND r.passed = 1 AND b.passed = 1 AND b.gate_mode = ? AND b.status = ?
+                      AND s.lockbox_days = ? AND c.lockbox_start = b.lockbox_start AND c.lockbox_end = b.lockbox_end
+                    ORDER BY r.receipt_id DESC LIMIT 1
+                    """,
+                    (str(candidate_id), tr, str(policy_hash), L3_GATE_MODE_EPROCESS, L3_STATUS_PASSED, DEFAULT_LOCKBOX_DAYS),
+                ).fetchone()
+                if row is None:
+                    return None
+                out = dict(row)
+                return out if self._persisted_eprocess_row_valid(out) else None
             row = conn.execute(
                 """
                 SELECT r.receipt_id, r.cohort_id, r.candidate_id, r.track, r.policy_hash,
@@ -1211,6 +1889,41 @@ class TrialLedger:
                 (str(candidate_id), tr, str(policy_hash)),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def find_overlapping_cohort(self, lockbox_start: str, lockbox_end: str) -> Optional[Dict[str, Any]]:
+        """Return the sealed cohort (or burned lockbox) whose window overlaps [start, end]."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT cohort_id, lockbox_start, lockbox_end, sealed_at FROM cohort_seals "
+                "WHERE lockbox_start <= ? AND lockbox_end >= ? ORDER BY cohort_index ASC LIMIT 1",
+                (str(lockbox_end), str(lockbox_start)),
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+            burned = conn.execute(
+                "SELECT strategy_family, candidate_id, lockbox_start, lockbox_end, burned_at "
+                "FROM lockbox_burns WHERE lockbox_start <= ? AND lockbox_end >= ? "
+                "ORDER BY burned_at ASC LIMIT 1",
+                (str(lockbox_end), str(lockbox_start)),
+            ).fetchone()
+            if burned is not None:
+                return {
+                    "cohort_id": None,
+                    "strategy_family": str(burned["strategy_family"]),
+                    "candidate_id": str(burned["candidate_id"]),
+                    "lockbox_start": str(burned["lockbox_start"]),
+                    "lockbox_end": str(burned["lockbox_end"]),
+                    "sealed_at": str(burned["burned_at"]),
+                }
+            bound = conn.execute(
+                "SELECT cohort_id, strategy_family, track, source_sha256, candidate_id, lockbox_start, lockbox_end, created_at "
+                "FROM l3_receipt_bindings WHERE lockbox_start <= ? AND lockbox_end >= ? "
+                "ORDER BY binding_id ASC LIMIT 1",
+                (str(lockbox_end), str(lockbox_start)),
+            ).fetchone()
+            if bound is not None:
+                return dict(bound)
+        return None
 
     def list_cohorts(self) -> List[Dict[str, Any]]:
         with closing(self._connect()) as conn:
@@ -1249,24 +1962,88 @@ class TrialLedger:
         return (burned is not None) or (receipt is not None) or (trial is not None)
 
     @staticmethod
-    def _reserve_weekly_slot_tx(
-        conn: sqlite3.Connection, iso_wk: str, tr: str, bid: str, phash: str,
-        mode: str, bot_cap: int, global_cap: int,
-    ) -> Tuple[Optional[int], int, int, str, str, bool]:
-        dup = conn.execute(
-            "SELECT reservation_id, bot_id FROM trial_reservations WHERE playbook_hash = ? AND status = 'RESERVED' ORDER BY reservation_id DESC LIMIT 1",
-            (phash,),
-        ).fetchone()
+    def _expire_prior_week_reservations_tx(conn: sqlite3.Connection, iso_wk: str, now_ts: str) -> int:
+        """Append EXPIRED markers for prior-week reservations that were never consumed.
+
+        trial_reservations is append-only (UPDATE/DELETE forbidden), so expiry is recorded as a
+        new marker row; weekly caps and duplicate detection only ever read the current ISO week.
+        """
+        rows = conn.execute(
+            """
+            SELECT reservation_id, iso_year_week, track, bot_id, playbook_hash, budget_mode, bot_cap, global_cap
+            FROM trial_reservations
+            WHERE status = 'RESERVED' AND iso_year_week <> ?
+            ORDER BY reservation_id ASC
+            """,
+            (iso_wk,),
+        ).fetchall()
+        # Expiry is append-only, so one reservation can accumulate several markers over time:
+        # skip any (week, track, bot, hash) that already carries an expiry/consumption marker.
+        already_marked = {
+            (str(r["iso_year_week"]), str(r["track"]), str(r["bot_id"]), str(r["playbook_hash"]))
+            for r in conn.execute(
+                "SELECT iso_year_week, track, bot_id, playbook_hash FROM trial_reservations "
+                "WHERE status IN ('EXPIRED', 'CONSUMED')"
+            ).fetchall()
+        }
+        expired = 0
+        for row in rows:
+            phash = str(row["playbook_hash"])
+            key = (str(row["iso_year_week"]), str(row["track"]), str(row["bot_id"]), phash)
+            if key in already_marked or TrialLedger._is_reservation_consumed(conn, str(row["bot_id"]), phash):
+                continue
+            already_marked.add(key)
+            conn.execute(
+                """
+                INSERT INTO trial_reservations (
+                    iso_year_week, track, bot_id, playbook_hash, budget_mode, bot_cap, global_cap, status, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'EXPIRED', ?, ?)
+                """,
+                (
+                    str(row["iso_year_week"]), str(row["track"]), str(row["bot_id"]), phash,
+                    str(row["budget_mode"]), int(row["bot_cap"]), int(row["global_cap"]),
+                    f"PRIOR_WEEK_UNCONSUMED:reservation={int(row['reservation_id'])}", now_ts,
+                ),
+            )
+            expired += 1
+        return expired
+
+    @staticmethod
+    def _weekly_usage_tx(conn: sqlite3.Connection, iso_wk: str, bid: str) -> Tuple[int, int]:
         global_used = int(conn.execute(
             "SELECT COUNT(*) AS cnt FROM trial_reservations WHERE iso_year_week = ? AND status = 'RESERVED'", (iso_wk,)
         ).fetchone()["cnt"])
         bot_used = int(conn.execute(
-            "SELECT COUNT(*) AS cnt FROM trial_reservations WHERE iso_year_week = ? AND bot_id = ? AND status = 'RESERVED'", (iso_wk, bid)
+            "SELECT COUNT(*) AS cnt FROM trial_reservations WHERE iso_year_week = ? AND bot_id = ? AND status = 'RESERVED'",
+            (iso_wk, bid),
         ).fetchone()["cnt"])
+        return global_used, bot_used
+
+    @staticmethod
+    def _reserve_weekly_slot_tx(
+        conn: sqlite3.Connection, iso_wk: str, tr: str, bid: str, phash: str,
+        mode: str, bot_cap: int, global_cap: int,
+    ) -> Tuple[Optional[int], int, int, str, str, bool]:
+        now_ts = _now_iso_bjt()
+        TrialLedger._expire_prior_week_reservations_tx(conn, iso_wk, now_ts)
+        # Duplicate detection is scoped to this ISO week + track + bot + playbook hash.
+        dup = conn.execute(
+            "SELECT reservation_id, bot_id FROM trial_reservations "
+            "WHERE iso_year_week = ? AND track = ? AND bot_id = ? AND playbook_hash = ? AND status = 'RESERVED' "
+            "ORDER BY reservation_id DESC LIMIT 1",
+            (iso_wk, tr, bid, phash),
+        ).fetchone()
+        global_used, bot_used = TrialLedger._weekly_usage_tx(conn, iso_wk, bid)
         if dup is not None:
             if TrialLedger._is_reservation_consumed(conn, str(dup["bot_id"]), phash):
                 return None, 0, 0, "DUPLICATE", "PLAYBOOK_HASH_ALREADY_TRIED", True
-            return int(dup["reservation_id"]), max(0, bot_used - 1), max(0, global_used - 1), "RESERVED", "RESUMED_UNCONSUMED_RESERVATION", False
+            # Resuming an existing reservation must still respect the weekly caps.
+            other_global, other_bot = max(0, global_used - 1), max(0, bot_used - 1)
+            if other_global >= global_cap:
+                return int(dup["reservation_id"]), other_bot, other_global, "QUEUED", f"WEEKLY_GLOBAL_CAP_REACHED:{other_global}/{global_cap}", False
+            if other_bot >= bot_cap:
+                return int(dup["reservation_id"]), other_bot, other_global, "QUEUED", f"WEEKLY_BOT_CAP_REACHED:{other_bot}/{bot_cap}", False
+            return int(dup["reservation_id"]), other_bot, other_global, "RESERVED", "RESUMED_UNCONSUMED_RESERVATION", False
         status, reason = (
             ("QUEUED", f"WEEKLY_GLOBAL_CAP_REACHED:{global_used}/{global_cap}") if global_used >= global_cap
             else ("QUEUED", f"WEEKLY_BOT_CAP_REACHED:{bot_used}/{bot_cap}") if bot_used >= bot_cap
@@ -1278,7 +2055,7 @@ class TrialLedger:
                 iso_year_week, track, bot_id, playbook_hash, budget_mode, bot_cap, global_cap, status, reason, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (iso_wk, tr, bid, phash, mode, bot_cap, global_cap, status, reason, _now_iso_bjt()),
+            (iso_wk, tr, bid, phash, mode, bot_cap, global_cap, status, reason, now_ts),
         )
         return int(cur.lastrowid), bot_used, global_used, status, reason, False
 
@@ -1375,6 +2152,102 @@ class TrialLedger:
             "cumulative_n_trials": n_trials,
         }
 
+    @staticmethod
+    def alpha_spending_level(alpha_base: float, look_index: int) -> float:
+        """alpha_k = alpha / (k * (k + 1)) so repeated looks cannot inflate false positives."""
+        k = max(1, int(look_index))
+        return float(alpha_base) / float(k * (k + 1))
+
+    def challenger_promotion_check_count(self, track: str) -> int:
+        tr = str(track or "A").strip().upper()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM challenger_promotion_checks WHERE track = ?", (tr,)
+            ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+
+    def record_challenger_promotion_check(
+        self, track: str, candidate_id: str = "", alpha_base: float = DEFAULT_CHALLENGER_ALPHA_BASE,
+    ) -> Dict[str, Any]:
+        """Record one challenger promotion look for ``track`` and return its alpha-spent level."""
+        tr = str(track or "A").strip().upper()
+        base = float(alpha_base)
+        with closing(self._connect()) as conn, conn:
+            prior = conn.execute(
+                "SELECT COUNT(*) FROM challenger_promotion_checks WHERE track = ?", (tr,)
+            ).fetchone()
+            k = int(prior[0] or 0) + 1
+            alpha_k = self.alpha_spending_level(base, k)
+            conn.execute(
+                "INSERT INTO challenger_promotion_checks (track, candidate_id, alpha_base, alpha_k, look_index, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (tr, str(candidate_id), base, alpha_k, k, _now_iso_bjt()),
+            )
+        return {"track": tr, "look_index": k, "alpha_base": base, "alpha_k": alpha_k}
+
+    def record_decision_opportunity_set(
+        self,
+        decision_date: str,
+        track: str,
+        *,
+        source: str = "",
+        candidate_id: str = "",
+        rule_id: str = "",
+        rule_text: str = "",
+        logic_type: str = "SEMANTIC",
+        opportunity_set: Optional[Mapping[str, Any]] = None,
+        outcome: str = "RECORDED",
+        notes: str = "",
+    ) -> int:
+        """Append one S1 translation attempt + decision-time opportunity set (never filtered)."""
+        dt = normalize_date_str(decision_date)
+        tr = str(track or "A").strip().upper()
+        lt = str(logic_type or "SEMANTIC").strip().upper()
+        if lt not in ("QUANT", "SEMANTIC"):
+            raise ValueError(f"Unsupported logic_type: {logic_type!r}")
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """
+                INSERT INTO decision_opportunity_sets (
+                    decision_date, track, source, candidate_id, rule_id, rule_text,
+                    logic_type, opportunity_set_json, outcome, notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dt, tr, str(source), str(candidate_id), str(rule_id), str(rule_text), lt,
+                    json.dumps(dict(opportunity_set or {}), sort_keys=True, ensure_ascii=False),
+                    str(outcome or "RECORDED"), str(notes), _now_iso_bjt(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_decision_opportunity_sets(
+        self, *, decision_date: Optional[str] = None, track: Optional[str] = None, limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if decision_date:
+            clauses.append("decision_date = ?")
+            params.append(normalize_date_str(decision_date))
+        if track:
+            clauses.append("track = ?")
+            params.append(str(track).strip().upper())
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(max(1, int(limit)))
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM decision_opportunity_sets {where}ORDER BY set_id DESC LIMIT ?", params
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["opportunity_set"] = json.loads(str(item.pop("opportunity_set_json") or "{}"))
+            except Exception:
+                item["opportunity_set"] = {}
+            out.append(item)
+        return out
+
     def record_incumbent_state(
         self,
         track: str,
@@ -1429,10 +2302,25 @@ class EProcessStreamSpec:
 
 
 DEFAULT_EPROCESS_STREAMS: Dict[str, EProcessStreamSpec] = {
-    "vs_cash": EProcessStreamSpec("vs_cash", low=-0.05, high=0.05, lam=3.0),
-    "vs_passive_null": EProcessStreamSpec("vs_passive_null", low=-0.05, high=0.05, lam=3.0),
-    "excess_adverse_cost": EProcessStreamSpec("excess_adverse_cost", low=-0.005, high=0.02, lam=30.0),
+    "vs_cash": EProcessStreamSpec("vs_cash", low=-0.05, high=0.05, lam=1.0),
+    "vs_passive_null": EProcessStreamSpec("vs_passive_null", low=-0.05, high=0.05, lam=1.0),
+    "excess_adverse_cost": EProcessStreamSpec("excess_adverse_cost", low=-0.005, high=0.02, lam=1.0),
 }
+
+# Strictly predictable anytime-valid e-process calibration for the degradation guardrail.
+# Every step standardises the observation by a scale estimated ONLY from strictly prior
+# observations, clips it predictably to [-C, C] (so the bounded log-MGF is exact), and
+# multiplies a supermartingale factor exp(lam*z - log cosh(lam*C)). A convex mixture over a
+# fixed lambda grid and over a universal prior on the changepoint (restart) index stays a
+# supermartingale, so Ville's inequality bounds the false-positive rate for ANY stream
+# distribution (Gaussian, heavy-tailed, volatility-regime-shift).
+EPROCESS_LAMBDA_MULTS: Tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0)
+EPROCESS_CLIP_BOUND = 1.0
+EPROCESS_MIN_STREAM_SCALE = 1e-4
+EPROCESS_SCALE_INFLATION = 1.0
+EPROCESS_RESTART_PRIOR_POWER = 1.5
+# zeta(1.5) so that sum_k k^-1.5 / zeta(1.5) == 1 exactly: the restart weights never exceed 1.
+EPROCESS_RESTART_PRIOR_ZETA = 2.612375348685488
 
 
 @dataclass(frozen=True)
@@ -1461,18 +2349,105 @@ class EProcessReport:
     triggered_streams: List[str]
 
 
-def _eval_changepoint_k(
-    clipped: np.ndarray, spec: EProcessStreamSpec, start_k: int, thresh_k: float,
-) -> Tuple[float, float, float, Optional[int]]:
-    sub = clipped[start_k - 1 :]
-    n_idx = np.arange(1, len(sub) + 1, dtype=np.float64)
-    w_sq_8 = ((spec.high - spec.low) ** 2) / 8.0
-    log_e = spec.lam * np.cumsum(sub) - (spec.lam ** 2) * n_idx * w_sq_8
-    log_th = math.log(thresh_k)
-    hits = np.flatnonzero(log_e >= log_th)
-    trig_abs = (start_k - 1 + int(hits[0])) if len(hits) > 0 else None
-    max_log = float(np.max(log_e))
-    return (max_log - log_th), float(log_e[-1]), max_log, trig_abs
+def e_process_threshold(n_streams: int, d: int = 1, alpha: float = DEFAULT_DEMOTE_ALPHA) -> float:
+    """Ville/Bonferroni wealth threshold shared by every guardrail stream."""
+    d_int = max(1, int(d))
+    return float(max(1, int(n_streams))) * 0.5 * float(d_int) * float(d_int + 1) / float(alpha)
+
+
+def _predictable_stream_scale(prefix: np.ndarray, *, floor: float, inflation: float) -> float:
+    """Scale from strictly prior observations only (RMS), floored so z stays finite."""
+    if prefix.size == 0:
+        return floor
+    rms = math.sqrt(float(np.mean(prefix ** 2)))
+    if not math.isfinite(rms):
+        return floor
+    return max(float(inflation) * rms, float(floor))
+
+
+def _predictable_standardized_stream(
+    clipped: np.ndarray, spec: EProcessStreamSpec,
+) -> Tuple[np.ndarray, int]:
+    """Clip x_t to the spec range, then predictably standardise to |z_t| <= CLIP_BOUND."""
+    n_obs = int(clipped.size)
+    z = np.zeros(n_obs, dtype=np.float64)
+    init_scale = max(abs(float(spec.low)), abs(float(spec.high)), EPROCESS_MIN_STREAM_SCALE)
+    clip = float(EPROCESS_CLIP_BOUND)
+    for t in range(n_obs):
+        if t == 0:
+            scale = init_scale
+        else:
+            scale = _predictable_stream_scale(
+                clipped[:t], floor=EPROCESS_MIN_STREAM_SCALE, inflation=EPROCESS_SCALE_INFLATION
+            )
+        raw = float(clipped[t]) / max(scale, EPROCESS_MIN_STREAM_SCALE)
+        z[t] = min(max(raw, -clip), clip)
+    return z, n_obs
+
+
+def _restart_prior_weights(n_obs: int) -> np.ndarray:
+    """Universal changepoint prior w_k = k^-1.5 / zeta(1.5) (partial sums stay <= 1)."""
+    k = np.arange(1, n_obs + 1, dtype=np.float64)
+    return np.power(k, -float(EPROCESS_RESTART_PRIOR_POWER)) / float(EPROCESS_RESTART_PRIOR_ZETA)
+
+
+def _log_cosh_bound(lam: float) -> float:
+    """Exact worst-case log-MGF for a mean-nonpositive variable bounded in [-C, C]."""
+    return math.log(math.cosh(float(lam) * float(EPROCESS_CLIP_BOUND)))
+
+
+def _mixture_e_log_trajectory(z: np.ndarray, lambdas: Sequence[float]) -> np.ndarray:
+    """Log of the restart-mixture e-process M_t over ALL past observations (anytime-valid).
+
+    M_t = sum_{k=1..t} w_k * mean_j prod_{i=k}^{t} exp(lam_j z_i - log cosh(lam_j C)).
+    Every component is a supermartingale in t and the weights w_k are constants with
+    sum_k w_k <= 1, so M_t itself is a supermartingale with M_0 <= 1 (no sliding window max,
+    no look-ahead scaling).
+    """
+    n_obs = int(z.size)
+    if n_obs == 0 or not lambdas:
+        return np.zeros(0, dtype=np.float64)
+    lams = np.asarray([float(lam) for lam in lambdas], dtype=np.float64)
+    factors = z[:, None] * lams[None, :] - np.asarray([_log_cosh_bound(l) for l in lams])[None, :]
+    cum = np.cumsum(factors, axis=0)  # (n, n_lam)
+    prior = _restart_prior_weights(n_obs)
+    log_w = np.log(prior)
+    prior_cum = np.cumsum(prior)
+    out = np.empty(n_obs, dtype=np.float64)
+    block = 256
+    for start in range(0, n_obs, block):
+        stop = min(n_obs, start + block)
+        for t in range(start, stop):
+            offsets = np.vstack([np.zeros((1, lams.size)), cum[:t]])  # cum before component start
+            comp = (cum[t][None, :] - offsets)[: t + 1]  # components k = 1..t+1
+            row_max = np.max(comp, axis=1)
+            # convex mixture over the lambda grid for each restart component
+            log_mix = row_max + np.log(np.mean(np.exp(comp - row_max[:, None]), axis=1))
+            vals = log_w[: t + 1] + log_mix
+            # components that have not started yet contribute their initial value 1
+            tail = max(0.0, 1.0 - float(prior_cum[t]))
+            terms = vals if tail <= 0.0 else np.append(vals, math.log(tail))
+            hi = float(np.max(terms))
+            out[t] = hi + math.log(float(np.sum(np.exp(terms - hi))))
+    return out
+
+
+def _trigger_verdict(
+    name: str, n_obs: int, log_traj: np.ndarray, threshold: float,
+) -> EProcessStreamResult:
+    if log_traj.size == 0:
+        return EProcessStreamResult(name, n_obs, 1.0, 1.0, threshold, False, None)
+    peak_idx = int(np.argmax(log_traj))
+    peak_log = float(log_traj[peak_idx])
+    log_thresh = math.log(max(float(threshold), 1e-12))
+    triggered = peak_log >= log_thresh
+    return EProcessStreamResult(
+        name=name, n_obs=n_obs,
+        e_value=float(math.exp(min(float(log_traj[-1]), 700.0))),
+        max_e_value=float(math.exp(min(peak_log, 700.0))),
+        threshold=float(threshold), triggered=triggered,
+        trigger_index=(peak_idx + 1) if triggered else None,
+    )
 
 
 def _eval_single_e_stream(
@@ -1484,29 +2459,23 @@ def _eval_single_e_stream(
     alpha: float,
     start_k: int,
     scan_changepoints: bool,
+    threshold: Optional[float] = None,
 ) -> Tuple[EProcessStreamResult, int]:
+    """Evaluate one degradation stream with the predictable anytime-valid mixture e-process."""
     if not (spec.high > spec.low and spec.lam > 0.0):
         raise ValueError(f"Invalid EProcessStreamSpec for {name!r}: {spec}")
-    base_thresh = 3.0 * float(d) * float(d + 1) * float(start_k) * float(start_k + 1) / alpha
+    thresh = float(threshold) if threshold is not None else e_process_threshold(3, d, alpha)
     arr = np.asarray(list(raw_obs), dtype=np.float64)
-    if arr.size == 0 or start_k > len(arr):
-        return EProcessStreamResult(name, int(arr.size), 1.0, 1.0, base_thresh, False, None), start_k
+    if arr.size == 0:
+        return EProcessStreamResult(name, 0, 1.0, 1.0, thresh, False, None), start_k
     if not np.all(np.isfinite(arr)):
         raise ValueError(f"Non-finite observation in e-process stream {name!r}")
     clipped = np.clip(arr, spec.low, spec.high)
-    k_range = range(1, len(clipped) + 1) if scan_changepoints else (start_k,)
-    best_margin, best = -math.inf, (start_k, base_thresh, 0.0, 0.0, None)
-    for k_i in k_range:
-        th_k = 3.0 * float(d) * float(d + 1) * float(k_i) * float(k_i + 1) / alpha
-        margin, tail_l, max_l, trig_abs = _eval_changepoint_k(clipped, spec, k_i, th_k)
-        if margin > best_margin:
-            best_margin, best = margin, (k_i, th_k, tail_l, max_l, trig_abs)
-    k_best, th_best, tail_l, max_l, trig_abs = best
-    res = EProcessStreamResult(
-        name=name, n_obs=len(clipped), e_value=math.exp(min(tail_l, 700.0)),
-        max_e_value=math.exp(min(max_l, 700.0)), threshold=th_best,
-        triggered=(trig_abs is not None), trigger_index=trig_abs,
-    )
+    z, n_obs = _predictable_standardized_stream(clipped, spec)
+    lambdas = [float(spec.lam) * m for m in EPROCESS_LAMBDA_MULTS]
+    log_traj = _mixture_e_log_trajectory(z, lambdas)
+    res = _trigger_verdict(name, n_obs, log_traj, thresh)
+    k_best = int(res.trigger_index or start_k)
     return res, k_best
 
 
@@ -1518,12 +2487,16 @@ def _evaluate_streams_batch(
     alpha_f: float,
     k_eff: int,
     scan_eff: bool,
+    threshold: float,
 ) -> Tuple[Dict[str, EProcessStreamResult], int]:
     results: Dict[str, EProcessStreamResult] = {}
     best_k, best_ratio = k_eff, -1.0
     for name, raw_obs in stream_observations.items():
-        spec = eff_specs.get(name) or EProcessStreamSpec(name, -0.05, 0.05, 3.0)
-        res, k_win = _eval_single_e_stream(name, raw_obs, spec, d=d_int, alpha=alpha_f, start_k=k_eff, scan_changepoints=scan_eff)
+        spec = eff_specs.get(name) or EProcessStreamSpec(name, -0.05, 0.05, 1.0)
+        res, k_win = _eval_single_e_stream(
+            name, raw_obs, spec, d=d_int, alpha=alpha_f, start_k=k_eff,
+            scan_changepoints=scan_eff, threshold=threshold,
+        )
         results[name] = res
         ratio = res.max_e_value / max(res.threshold, 1e-12)
         if ratio > best_ratio:
@@ -1540,21 +2513,23 @@ def evaluate_e_process(
     specs: Optional[Mapping[str, EProcessStreamSpec]] = None,
     scan_changepoints: Optional[bool] = None,
 ) -> EProcessReport:
-    """Evaluate time-uniform one-sided e-process across 3 degradation streams (scanning changepoints k=1..n)."""
+    """Evaluate a time-uniform one-sided e-process mixture across degradation streams."""
     d_int, alpha_f = max(1, int(d)), float(alpha)
     if not (0.0 < alpha_f < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
     k_eff = 1 if k is None else max(1, int(k))
     scan_eff = (k is None or k_eff == 1) if scan_changepoints is None else bool(scan_changepoints)
     eff_specs = {**DEFAULT_EPROCESS_STREAMS, **(dict(specs) if specs else {})}
+    threshold = e_process_threshold(len(stream_observations), d_int, alpha_f)
     results, best_k = _evaluate_streams_batch(
-        stream_observations, eff_specs, d_int=d_int, alpha_f=alpha_f, k_eff=k_eff, scan_eff=scan_eff,
+        stream_observations, eff_specs, d_int=d_int, alpha_f=alpha_f, k_eff=k_eff,
+        scan_eff=scan_eff, threshold=threshold,
     )
     rep_k = best_k if scan_eff else k_eff
-    rep_thresh = 3.0 * float(d_int) * float(d_int + 1) * float(rep_k) * float(rep_k + 1) / alpha_f
     triggered_names = [name for name, res in results.items() if res.triggered]
+    rep_k = max(1, int(rep_k))
     return EProcessReport(
-        demote=bool(triggered_names), threshold=rep_thresh, d=d_int, k=rep_k,
+        demote=bool(triggered_names), threshold=threshold, d=d_int, k=rep_k,
         alpha=alpha_f, streams=results, triggered_streams=triggered_names,
     )
 
@@ -1586,6 +2561,294 @@ def compute_incumbent_e_process(
     return evaluate_e_process(
         {"vs_cash": deg_cash.tolist(), "vs_passive_null": deg_null.tolist(), "excess_adverse_cost": cost_arr.tolist()},
         d=d, k=k, alpha=alpha, specs=specs, scan_changepoints=scan_changepoints,
+    )
+
+
+def _as_of_cutoff(as_of_date: Optional[str]) -> Optional[str]:
+    if not as_of_date:
+        return None
+    return normalize_date_str(as_of_date)[:10]
+
+
+def _safe_json_mapping(raw: Any) -> Mapping[str, Any]:
+    try:
+        parsed = json.loads(str(raw or "{}"))
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, Mapping) else {}
+
+
+def _within_as_of(row_dt: str, cutoff: Optional[str]) -> bool:
+    return cutoff is None or not row_dt or row_dt <= cutoff
+
+
+def _eval_row_l2_hash(row: sqlite3.Row, cutoff: Optional[str]) -> Optional[str]:
+    m = _safe_json_mapping(row["metrics_json"])
+    sha = str(m.get("source_sha256") or "").strip().lower()
+    row_dt = str(m.get("end_date") or m.get("l2_end_date") or row["evaluated_at"] or "")[:10]
+    return sha if (sha and _within_as_of(row_dt, cutoff)) else None
+
+
+def _collect_shadow_l2_hashes(shadow_db: Optional[Path], cutoff: Optional[str]) -> set[str]:
+    """Collect distinct non-empty source_sha256 from L2 strategy_evaluations (including rejections)."""
+    if shadow_db is None or not Path(shadow_db).exists():
+        return set()
+    try:
+        with closing(sqlite3.connect(f"file:{Path(shadow_db)}?mode=ro", uri=True, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT metrics_json, evaluated_at FROM strategy_evaluations "
+                "WHERE stage IN ('sandbox_l2', 'L2_BACKTEST')"
+            ).fetchall()
+    except sqlite3.Error:
+        return set()
+    return {h for r in rows if (h := _eval_row_l2_hash(r, cutoff))}
+
+
+def _has_l2_provenance(feature_mode: str, verdict: Mapping[str, Any], sha: str, shadow_hashes: set[str]) -> bool:
+    if str(feature_mode or "").strip().lower() == "live_shadow":
+        return False
+    stage = str(verdict.get("stage") or "").strip().upper()
+    explicit_l2 = stage in ("SANDBOX_L2", "L2_BACKTEST") or any(
+        verdict.get(k) for k in ("l2_provenance", "oos_days", "splits_count", "evaluator_epoch")
+    )
+    if stage in ("JUDGE_L3", "L3_JUDGE") and not verdict.get("l2_provenance"):
+        return sha in shadow_hashes
+    return sha in shadow_hashes or explicit_l2
+
+
+def _trial_row_l2_hash(row: sqlite3.Row, cutoff: Optional[str], shadow_hashes: set[str]) -> Optional[str]:
+    sha = str(row["source_sha256"] or "").strip().lower()
+    if not sha:
+        return None
+    v = _safe_json_mapping(row["verdict_json"])
+    if not _has_l2_provenance(str(row["feature_mode"] or ""), v, sha, shadow_hashes):
+        return None
+    row_dt = str(v.get("l2_end_date") or v.get("end_date") or row["created_at"] or "")[:10]
+    return sha if _within_as_of(row_dt, cutoff) else None
+
+
+def _collect_trial_l2_hashes(ledger_db: Optional[Path], cutoff: Optional[str], shadow_hashes: set[str]) -> set[str]:
+    if ledger_db is None or not Path(ledger_db).exists():
+        return set()
+    try:
+        with closing(sqlite3.connect(f"file:{Path(ledger_db)}?mode=ro", uri=True, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT source_sha256, feature_mode, verdict_json, created_at FROM trials"
+            ).fetchall()
+    except sqlite3.Error:
+        return set()
+    return {h for r in rows if (h := _trial_row_l2_hash(r, cutoff, shadow_hashes))}
+
+
+def count_distinct_evaluated_l2_hashes(
+    *,
+    ledger_db: Optional[Path] = None,
+    shadow_db: Optional[Path] = None,
+    as_of_date: Optional[str] = None,
+    current_source_sha256: Optional[str] = None,
+) -> int:
+    """Count distinct evaluated L2 source_sha256 across shadow L2 evaluations (incl. rejections)
+    and TrialLedger entries with L2 provenance, deduplicated via union with as-of isolation.
+    """
+    cutoff = _as_of_cutoff(as_of_date)
+    shadow_hashes = _collect_shadow_l2_hashes(shadow_db, cutoff)
+    trial_hashes = _collect_trial_l2_hashes(ledger_db, cutoff, shadow_hashes)
+    all_hashes = shadow_hashes | trial_hashes
+    cur = str(current_source_sha256 or "").strip().lower()
+    if cur:
+        all_hashes.add(cur)
+    return max(1, len(all_hashes))
+
+
+def _l3_non_burn_verdict(
+    *,
+    status: str,
+    candidate_id: str,
+    strategy_family: str,
+    feature_mode: str,
+    track: str,
+    source_sha256: str,
+    lockbox_start: str,
+    lockbox_end: str,
+    round_trips: Optional[int],
+    reject_reasons: Sequence[str],
+    leakage_violations: Sequence[str],
+    constraint_violations: Sequence[str],
+) -> JudgeVerdict:
+    return JudgeVerdict(
+        candidate_id=candidate_id, strategy_family=strategy_family, feature_mode=feature_mode,
+        j_pi=0.0, dsr=0.0, sample_sr=0.0, pbo=None, n_trials=1, promoted=False,
+        pairwise_lcb={}, pairwise_mean={},
+        leakage_violations=list(leakage_violations),
+        constraint_violations=list(constraint_violations),
+        reject_reasons=list(reject_reasons),
+        require_pbo=False, gate_mode=L3_GATE_MODE_EPROCESS, status=status, burnable=False,
+        e_process=None, track=str(track or "A").strip().upper(),
+        source_sha256=str(source_sha256 or "").strip(),
+        lockbox_start=str(lockbox_start or ""), lockbox_end=str(lockbox_end or ""),
+        round_trips=round_trips,
+    )
+
+
+def _validate_l3_returns(
+    strategy_returns: Sequence[float], benchmark_returns: Sequence[float],
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[str]]:
+    try:
+        r_strat = _validate_finite_array(strategy_returns, "strategy_returns", min_len=1)
+        r_bench = _validate_finite_array(benchmark_returns, "benchmark_returns", min_len=1)
+    except ValueError as exc:
+        return None, None, f"MISSING_EVIDENCE:{exc}"
+    if len(r_strat) != len(r_bench):
+        return None, None, f"MISSING_EVIDENCE:length_mismatch:{len(r_strat)}!={len(r_bench)}"
+    return r_strat, r_bench, None
+
+
+def _l3_eprocess_reject_reasons(
+    report: EProcessReport, sr: EProcessStreamResult, leak_list: Sequence[str], const_list: Sequence[str],
+) -> List[str]:
+    reasons: List[str] = []
+    if report.demote:
+        reasons.append(f"E_PROCESS_DETERIORATION:vs_benchmark:max_e={sr.max_e_value:.4f}>=threshold={report.threshold:.4f}")
+    if leak_list:
+        reasons.append(f"Leakage violations: {list(leak_list)}")
+    if const_list:
+        reasons.append(f"Constraint violations: {list(const_list)}")
+    return reasons
+
+
+def _build_l3_eprocess_verdict(
+    r_strat: np.ndarray,
+    r_bench: np.ndarray,
+    *,
+    meta: Mapping[str, Any],
+    alpha: float,
+    d: int,
+    spec: Optional[EProcessStreamSpec],
+    leak_list: Sequence[str],
+    const_list: Sequence[str],
+) -> JudgeVerdict:
+    deg_bench = -_daily_log_growth_uplift(r_strat, r_bench)
+    eff_spec = spec or EProcessStreamSpec("vs_benchmark", low=-0.05, high=0.05, lam=1.0)
+    report = evaluate_e_process(
+        {"vs_benchmark": deg_bench.tolist()}, d=d, alpha=alpha, specs={"vs_benchmark": eff_spec},
+    )
+    sr = report.streams["vs_benchmark"]
+    reject_reasons = _l3_eprocess_reject_reasons(report, sr, leak_list, const_list)
+    promoted = len(reject_reasons) == 0
+    mean_uplift = float(np.mean(-deg_bench))
+    return JudgeVerdict(
+        candidate_id=str(meta["candidate_id"]), strategy_family=str(meta["strategy_family"]),
+        feature_mode=str(meta["feature_mode"]), j_pi=mean_uplift, dsr=0.0, sample_sr=0.0,
+        pbo=None, n_trials=1, promoted=promoted, pairwise_lcb={}, pairwise_mean={"vs_benchmark": mean_uplift},
+        leakage_violations=list(leak_list), constraint_violations=list(const_list),
+        reject_reasons=reject_reasons, require_pbo=False, gate_mode=L3_GATE_MODE_EPROCESS,
+        status=(L3_STATUS_PASSED if promoted else L3_STATUS_REJECTED), burnable=True,
+        e_process={
+            "demote": bool(report.demote), "alpha": float(report.alpha),
+            "threshold": float(report.threshold), "d": int(report.d),
+            "streams": ["vs_benchmark"], "e_value": float(sr.e_value),
+            "max_e_value": float(sr.max_e_value), "triggered": bool(sr.triggered),
+            "trigger_index": sr.trigger_index,
+        },
+        track=str(meta["track"]), source_sha256=str(meta["source_sha256"]),
+        lockbox_start=str(meta["lockbox_start"]), lockbox_end=str(meta["lockbox_end"]),
+        round_trips=meta["round_trips"],
+    )
+
+
+def _l3_no_trades_reason(round_trips: Optional[int], r_strat: np.ndarray) -> Optional[str]:
+    if round_trips is not None and int(round_trips) == 0:
+        return "ZERO_ROUND_TRIPS"
+    if len(r_strat) < 2 or float(np.std(r_strat, ddof=1)) <= 1e-12:
+        return "ZERO_RETURN_VARIABILITY"
+    return None
+
+
+def _track_b_infeas_reasons(
+    meta: Mapping[str, Any], track_b_infeasible: bool, raw_reasons: Sequence[str],
+) -> List[str]:
+    if meta["track"] != "B" or not track_b_infeasible or meta["round_trips"]:
+        return []
+    return [str(r) for r in raw_reasons if str(r).strip()]
+
+
+def _check_l3_non_burn(
+    strategy_returns: Sequence[float],
+    benchmark_returns: Sequence[float],
+    meta: Mapping[str, Any],
+    *,
+    track_b_infeasible: bool,
+    track_b_reject_reasons: Sequence[str],
+    leak_list: Sequence[str],
+    const_list: Sequence[str],
+) -> Tuple[Optional[JudgeVerdict], Optional[np.ndarray], Optional[np.ndarray]]:
+    pos_b = _track_b_infeas_reasons(meta, track_b_infeasible, track_b_reject_reasons)
+    if pos_b:
+        return _l3_non_burn_verdict(
+            status=L3_STATUS_INFEASIBLE_AT_TRACK_B, **meta,
+            reject_reasons=[L3_STATUS_INFEASIBLE_AT_TRACK_B, *pos_b],
+            leakage_violations=leak_list, constraint_violations=const_list,
+        ), None, None
+    r_strat, r_bench, err = _validate_l3_returns(strategy_returns, benchmark_returns)
+    if err is not None:
+        return _l3_non_burn_verdict(
+            status=L3_STATUS_MISSING_EVIDENCE, **meta, reject_reasons=[err],
+            leakage_violations=leak_list, constraint_violations=const_list,
+        ), None, None
+    if meta["round_trips"] is None:
+        return _l3_non_burn_verdict(
+            status=L3_STATUS_MISSING_EVIDENCE, **meta, reject_reasons=["MISSING_EVIDENCE:round_trips_required"],
+            leakage_violations=leak_list, constraint_violations=const_list,
+        ), None, None
+    detail = _l3_no_trades_reason(meta["round_trips"], r_strat)
+    if detail is not None:
+        return _l3_non_burn_verdict(
+            status=L3_STATUS_NO_TRADES, **meta, reject_reasons=[L3_STATUS_NO_TRADES, detail],
+            leakage_violations=leak_list, constraint_violations=const_list,
+        ), None, None
+    return None, r_strat, r_bench
+
+
+def evaluate_l3_deterioration(
+    strategy_returns: Sequence[float],
+    benchmark_returns: Sequence[float],
+    *,
+    candidate_id: str = "anonymous",
+    strategy_family: str = "default",
+    feature_mode: str = "combined",
+    track: str = "A",
+    source_sha256: str = "",
+    lockbox_start: str = "",
+    lockbox_end: str = "",
+    alpha: float = DEFAULT_L3_EPROCESS_ALPHA,
+    d: int = 1,
+    round_trips: Optional[int] = None,
+    track_b_infeasible: bool = False,
+    track_b_reject_reasons: Sequence[str] = (),
+    leakage_violations: Sequence[str] = (),
+    constraint_violations: Sequence[str] = (),
+    spec: Optional[EProcessStreamSpec] = None,
+) -> JudgeVerdict:
+    """Single-benchmark L3 deterioration e-process gate (alpha=0.01, no DSR, no 4x2 LCB)."""
+    meta: Dict[str, Any] = {
+        "candidate_id": candidate_id, "strategy_family": strategy_family, "feature_mode": feature_mode,
+        "track": str(track or "A").strip().upper(), "source_sha256": str(source_sha256 or "").strip(),
+        "lockbox_start": str(lockbox_start or ""), "lockbox_end": str(lockbox_end or ""),
+        "round_trips": round_trips,
+    }
+    leak_list, const_list = list(leakage_violations), list(constraint_violations)
+    non_burn, r_strat, r_bench = _check_l3_non_burn(
+        strategy_returns, benchmark_returns, meta,
+        track_b_infeasible=track_b_infeasible, track_b_reject_reasons=track_b_reject_reasons,
+        leak_list=leak_list, const_list=const_list,
+    )
+    if non_burn is not None or r_strat is None or r_bench is None:
+        return non_burn  # type: ignore[return-value]
+    return _build_l3_eprocess_verdict(
+        r_strat, r_bench, meta=meta, alpha=alpha, d=d, spec=spec,
+        leak_list=leak_list, const_list=const_list,
     )
 
 
@@ -1626,7 +2889,10 @@ def run_paired_ablation(
     bt = harness or BacktestHarness()
     runner = AnonymizedPanelRunner(seed=seed)
 
-    null_weights = build_passive_null_weight_matrix(universe_df, panel.trade_dates, panel.codes, top_n=top_n_null)
+    null_weights = build_passive_null_weight_matrix(
+        universe_df, panel.trade_dates, panel.codes, top_n=top_n_null,
+        buy_eligible=panel.buy_eligible, median_amount_20d=panel.median_amount_20d,
+    )
     null_res: Dict[str, BacktestResult] = bt.run_stress_grid(panel, null_weights, scenarios=scenarios, is_passive_null=True)
     null_rets = {k: v.daily_returns for k, v in null_res.items()}
     cash_rets = {k: np.zeros_like(v.daily_returns) for k, v in null_res.items()}

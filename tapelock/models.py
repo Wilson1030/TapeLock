@@ -16,6 +16,7 @@ class Lot:
     buy_date: str
     unlock_after_date: str
     pending_cash_div: Decimal = Decimal("0.00")
+    entry_fee: Decimal = Decimal("0.00")
 
     def is_sellable_on(self, trade_date: str) -> bool:
         """Return True when this lot has unlocked for selling on trade_date."""
@@ -118,6 +119,9 @@ class OrderRequest:
     stop_price: Optional[Decimal] = None
     exit_type: Optional[str] = None
     created_at: Optional[str] = None
+    # Wave 7B: optional TRAILING_STOP retrace fraction (0 < trail_pct < 1); the tracked peak
+    # price travels in `stop_price` so the matcher stays pure and stateless.
+    trail_pct: Optional[Decimal] = None
 
 
 @dataclass

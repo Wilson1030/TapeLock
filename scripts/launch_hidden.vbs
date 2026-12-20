@@ -5,7 +5,7 @@ Option Explicit
 
 Dim shell, mode, root, runner, cmd
 If WScript.Arguments.Count < 1 Then
-    WScript.Echo "usage: wscript launch_hidden.vbs <tick|daily-lake|eod-promotion|evening-intel|cctv-evening>"
+    WScript.Echo "usage: wscript launch_hidden.vbs <tick|tick-1531|daily-lake|eod-promotion|evening-intel|cctv-evening|premarket-health-0810|bots-morning-0820|bots-intraday-1030|bots-intraday-1330|bots-postclose-1515|bots-postclose-1545|dashboard-server>"
     WScript.Quit 2
 End If
 

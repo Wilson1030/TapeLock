@@ -209,7 +209,7 @@ try {
     throw
 }
 
-# 2. Quiesce/disable/stop legacy ashare_sim scheduled tasks and python/pythonw processes BEFORE final migration & backup
+# 2. Quiesce/disable/stop legacy ashare_sim scheduled tasks and python/pythonw processes BEFORE backup & migration
 $disabledLegacyTasks = @()
 try {
     foreach ($legacyName in $legacyTasks) {
@@ -238,7 +238,24 @@ try {
     throw
 }
 
-# 3. Final migration of ashare_sim trades/playbooks/reviews into TapeLock shadow.db
+# 3. Timestamped consistent SQLite online backup of shadow.db BEFORE migrate rewrites it
+#    (Bug #16: the backup used to run after migration, so the pre-cutover image was lost).
+$stamp = $nowBjt.ToString('yyyyMMdd_HHmmss', [Globalization.CultureInfo]::InvariantCulture)
+$backupPath = Join-Path $BackupDir ("shadow_pre_cutover_{0}.db" -f $stamp)
+Invoke-Step -Description "Online SQLite backup of '$ShadowDb' to '$backupPath'" -Action {
+    if (-not (Test-Path -LiteralPath $ShadowDb -PathType Leaf)) {
+        Write-Output "[SKIP] Shadow DB not found for backup (fresh cutover): $ShadowDb"
+        return
+    }
+    New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+    $pyBackup = "import sqlite3, sys; src=sqlite3.connect(sys.argv[1]); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close(); src.close()"
+    & $python -c $pyBackup $ShadowDb $backupPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "SQLite online backup failed with exit code $LASTEXITCODE"
+    }
+}
+
+# 4. Final migration of ashare_sim trades/playbooks/reviews into TapeLock shadow.db
 $migrateArgs = @('-m', 'tapelock.cli', 'migrate', '--source-db', $SourceDb, '--target-db', $ShadowDb)
 Invoke-Step -Description ("Run final migration: $python " + ($migrateArgs -join ' ')) -Action {
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
@@ -257,21 +274,6 @@ Invoke-Step -Description ("Run final migration: $python " + ($migrateArgs -join 
         }
     } finally {
         Pop-Location
-    }
-}
-
-# 4. Timestamped consistent SQLite online backup of shadow.db under D:\Orca\tapelock\data\backups\
-$stamp = $nowBjt.ToString('yyyyMMdd_HHmmss', [Globalization.CultureInfo]::InvariantCulture)
-$backupPath = Join-Path $BackupDir ("shadow_pre_cutover_{0}.db" -f $stamp)
-Invoke-Step -Description "Online SQLite backup of '$ShadowDb' to '$backupPath'" -Action {
-    if (-not (Test-Path -LiteralPath $ShadowDb -PathType Leaf)) {
-        throw "Shadow DB not found for backup: $ShadowDb"
-    }
-    New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
-    $pyBackup = "import sqlite3, sys; src=sqlite3.connect(sys.argv[1]); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close(); src.close()"
-    & $python -c $pyBackup $ShadowDb $backupPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "SQLite online backup failed with exit code $LASTEXITCODE"
     }
 }
 

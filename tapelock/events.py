@@ -13,7 +13,12 @@ from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, T
 import numpy as np
 import pandas as pd
 
-from tapelock.rules import is_main_board_stock, normalize_date_str, normalize_main_board_symbol
+from tapelock.rules import (
+    is_main_board_stock,
+    next_cn_trading_day,
+    normalize_date_str,
+    normalize_main_board_symbol,
+)
 
 BJT = timezone(timedelta(hours=8))
 SUBDAY_CUTOFF_HHMMSS = "14:40:00"
@@ -122,8 +127,14 @@ def _parse_bjt_datetime(ts_str: str) -> Tuple[str, dt_time]:
 
 
 def _next_trading_day(dt_str: str, sorted_trading_dates: Sequence[str]) -> Optional[str]:
+    """Next session after dt_str; synthesise beyond calendar coverage instead of dropping the row."""
     idx = bisect.bisect_right(sorted_trading_dates, dt_str)
-    return sorted_trading_dates[idx] if idx < len(sorted_trading_dates) else None
+    if idx < len(sorted_trading_dates):
+        return sorted_trading_dates[idx]
+    if not sorted_trading_dates and not dt_str:
+        return None
+    anchor = max(str(dt_str), str(sorted_trading_dates[-1])) if sorted_trading_dates else str(dt_str)
+    return next_cn_trading_day(anchor)
 
 
 def _parse_ts_pair(ts_str: Optional[str]) -> Optional[Tuple[str, dt_time]]:
@@ -244,6 +255,37 @@ def _extract_amount_yi(text: str) -> Optional[float]:
     return min(10.0, max(0.0, val / scale))
 
 
+def _amount_to_yi(val: float, unit: str) -> float:
+    return val if str(unit).startswith("亿") else val / 10000.0
+
+
+def extract_earnings_growth_midpoint_pct(title: str) -> Optional[float]:
+    """Deterministic % growth midpoint from an earnings pre-announcement title (percent units)."""
+    text = str(title or "")
+    m_range = _PCT_RANGE_RE.search(text)
+    if m_range:
+        return round(0.5 * (abs(float(m_range.group(1))) + abs(float(m_range.group(2)))), 2)
+    m_single = _PCT_SINGLE_RE.search(text)
+    return round(abs(float(m_single.group(1))), 2) if m_single else None
+
+
+def extract_buyback_amount_yi(title: str) -> Optional[float]:
+    """Deterministic buyback amount midpoint in 亿元 (handles 不低于X亿元不超过Y亿元 ranges)."""
+    vals = [_amount_to_yi(float(v), unit) for v, unit in _AMOUNT_RE.findall(str(title or ""))]
+    vals = [v for v in vals if v > 0.0]
+    if not vals:
+        return None
+    return round(0.5 * (min(vals) + max(vals)) if len(vals) > 1 else vals[0], 4)
+
+
+def extract_cninfo_magnitude_meta(title: str) -> Dict[str, Any]:
+    """Deterministic magnitude metadata for CNINFO earnings / buyback titles."""
+    return {
+        "growth_midpoint_pct": extract_earnings_growth_midpoint_pct(title),
+        "buyback_amount_yi": extract_buyback_amount_yi(title),
+    }
+
+
 def _clamp_dir(val: float) -> float:
     return float(max(-1.0, min(1.0, val)))
 
@@ -271,6 +313,9 @@ def _match_unlock_or_buyback(text: str) -> Optional[Tuple[EventType, float, floa
     if _UNLOCK_RE.search(text):
         return EventType.UNLOCK_CALENDAR, -1.0, _default_if_none(_extract_pct_magnitude(text), 0.5)
     if _BUYBACK_RE.search(text):
+        amount_yi = extract_buyback_amount_yi(text)
+        if amount_yi is not None:
+            return EventType.BUYBACK, 1.0, float(min(10.0, amount_yi / 10.0))
         mag = _extract_amount_yi(text) or _extract_pct_magnitude(text)
         return EventType.BUYBACK, 1.0, _default_if_none(mag, 0.5)
     return None
@@ -282,6 +327,9 @@ def _match_stake_or_earnings(text: str) -> Optional[Tuple[EventType, float, floa
         return EventType.STAKE_CHANGE, direction, _default_if_none(_extract_pct_magnitude(text), 0.25)
     if _EARNINGS_RE.search(text):
         direction = _directional_score(bool(_EARNINGS_POS_RE.search(text)), bool(_EARNINGS_NEG_RE.search(text)))
+        midpoint = extract_earnings_growth_midpoint_pct(text)
+        if midpoint is not None:
+            return EventType.EARNINGS_REVISION, direction, float(min(10.0, midpoint / 100.0))
         return EventType.EARNINGS_REVISION, direction, _default_if_none(_extract_pct_magnitude(text), 0.25)
     return None
 
@@ -362,6 +410,22 @@ def _pick_corp_anchor_date(row: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _finite_corp_number(row: Mapping[str, Any], key: str) -> float:
+    """Coerce a corp-action ratio to a finite float; NaN/None/garbage collapse to 0.0.
+
+    `float(nan or 0.0)` stays NaN because NaN is truthy, and `min(10.0, nan)` then silently
+    returns 10.0, so every non-finite input must be rejected explicitly with math.isfinite.
+    """
+    raw = row.get(key)
+    if raw is None:
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return val if math.isfinite(val) else 0.0
+
+
 def parse_corp_action_row(
     row: Mapping[str, Any],
     trading_dates: Sequence[str],
@@ -371,12 +435,12 @@ def parse_corp_action_row(
     if canon_code is None:
         return None
 
-    cash_div = float(row.get("cash_div_per_share") or 0.0)
-    bonus_sh = float(row.get("bonus_shares_per_share") or 0.0)
-    trans_sh = float(row.get("transfer_shares_per_share") or 0.0)
+    cash_div = _finite_corp_number(row, "cash_div_per_share")
+    bonus_sh = _finite_corp_number(row, "bonus_shares_per_share")
+    trans_sh = _finite_corp_number(row, "transfer_shares_per_share")
     total_expansion = cash_div + bonus_sh + trans_sh
     anchor_date = _pick_corp_anchor_date(row)
-    if total_expansion <= 0.0 or anchor_date is None:
+    if not math.isfinite(total_expansion) or total_expansion <= 0.0 or anchor_date is None:
         return None
 
     eff_date = resolve_pit_effective_trade_date(
@@ -387,9 +451,12 @@ def parse_corp_action_row(
         return None
 
     ex_dt = _clean_opt_str(row.get("ex_date")) or anchor_date
+    magnitude = min(10.0, total_expansion)
+    if not math.isfinite(magnitude):
+        return None
     return EventFeature(
         code=canon_code, event_type=EventType.DIVIDEND_CALENDAR, direction=1.0,
-        magnitude=float(min(10.0, total_expansion)),
+        magnitude=float(magnitude),
         effective_trade_date=eff_date, first_seen_ts=None, source_id=f"corp:{canon_code}:{ex_dt}",
         ann_date=anchor_date, ann_ts=None, ts_precision="DATE_ONLY",
         title=f"corp_action cash={cash_div:.4f} bonus={bonus_sh:.4f} transfer={trans_sh:.4f}",
