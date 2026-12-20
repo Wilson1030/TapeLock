@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ from tapelock.bot_runner import (
     TRADER_BOT_IDS,
     TRADING_WINDOWS,
     WINDOW_BOTS,
+    build_bot_prompt,
     default_orca_invoker,
     list_bot_schedule_status,
     normalize_bot_id,
@@ -140,6 +142,17 @@ def test_dry_run_prompts_and_no_completion(tmp_path: Path) -> None:
     assert "mcp-refiner" in dry_res["planned_prompts"]["S1"]
 
 
+@pytest.mark.parametrize("bot_id", ["A1", "B2", "S1"])
+def test_build_bot_prompt_disables_orchestration_reply_for_headless_scheduler(
+    tmp_path: Path, bot_id: str
+) -> None:
+    prompt = build_bot_prompt(BOT_BY_ID[bot_id], "postclose_1515", "2026-12-16", tmp_path / "shadow.db")
+    assert "Do NOT call `orca orchestration reply`" in prompt
+    assert "term_tapelock_scheduler" in prompt
+    assert "no reply mailbox" in prompt
+    assert "current chat" in prompt
+
+
 def test_list_bot_schedule_status_transitions(tmp_path: Path) -> None:
     shadow_db = tmp_path / "shadow.db"
     before = list_bot_schedule_status(shadow_db, trade_date="2026-12-14")
@@ -182,53 +195,79 @@ def test_non_trading_day_skip_and_override(tmp_path: Path) -> None:
     assert res_override["ok"] is True and calls == ["A1"]
 
 
+def _assert_new_chat_cmd(cmd: List[str], expected_subject: str) -> None:
+    assert cmd[:6] == ["orca", "orchestration", "send", "--to", "bot:AShare-A1", "--type"]
+    assert "handoff" in cmd
+    assert "--body-file" in cmd
+    assert cmd[cmd.index("--chat") + 1] == "new"
+    assert cmd[cmd.index("--subject") + 1] == expected_subject
+
+
 def test_default_orca_invoker_command(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_test_123")
-    bot = BOT_BY_ID["A1"]
-    fake_proc = subprocess.CompletedProcess(args=["orca"], returncode=0, stdout=json.dumps({"id": "msg_123"}), stderr="")
+    fake_proc = subprocess.CompletedProcess(
+        args=["orca"],
+        returncode=0,
+        stdout=json.dumps({"ok": True, "result": {"messageId": "msg_123", "chatId": "chat-live-new"}}),
+        stderr="",
+    )
     with mock.patch("tapelock.bot_runner.subprocess.run", return_value=fake_proc) as run_mock:
-        res = default_orca_invoker(bot, "morning_0820", "2026-12-14", "hello prompt")
-    assert res["dispatched"] is True and res["orca_name"] == "AShare-A1"
+        res = default_orca_invoker(BOT_BY_ID["A1"], "morning_0820", "2026-12-14", "hello prompt")
+    assert res["dispatched"] is True
+    assert res["chat_mode"] == "new"
+    assert res["chat_id"] == "chat-live-new"
+    assert "sender_handle" not in res
     cmd = run_mock.call_args.args[0]
-    assert cmd[:6] == ["orca", "orchestration", "send", "--to", "bot:AShare-A1", "--type"]
-    assert "handoff" in cmd and "--body-file" in cmd
+    _assert_new_chat_cmd(cmd, "[TapeLock morning_0820] 2026-12-14 A1")
+    assert "--from" not in cmd
     assert run_mock.call_args.kwargs["input"] == "hello prompt"
 
 
 def test_default_orca_invoker_headless_without_terminal_handle(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ORCA_TERMINAL_HANDLE", raising=False)
-    bot = BOT_BY_ID["A1"]
-    chats_payload = {
-        "ok": True,
-        "result": {
-            "bot": "AShare-A1",
-            "chats": [
-                {"id": "chat-closed", "home": True, "closed": True},
-                {"id": "chat-non-home", "home": False, "closed": False},
-                {"id": "chat-home-open", "home": True, "closed": False},
-            ],
-        },
-    }
-    send_payload = {"ok": True, "result": {"requestId": "req_456"}}
-    procs = [
-        subprocess.CompletedProcess(args=["orca"], returncode=0, stdout=json.dumps(chats_payload), stderr=""),
-        subprocess.CompletedProcess(args=["orca"], returncode=0, stdout=json.dumps(send_payload), stderr=""),
-    ]
-    with mock.patch("tapelock.bot_runner.subprocess.run", side_effect=procs) as run_mock:
-        res = default_orca_invoker(bot, "postclose_1515", "2026-12-14", "hello headless")
+    send_payload = {"ok": True, "result": {"messageId": "msg_456", "chat": {"id": "chat-fresh-456"}}}
+    fake_proc = subprocess.CompletedProcess(args=["orca"], returncode=0, stdout=json.dumps(send_payload), stderr="")
+    with mock.patch("tapelock.bot_runner.subprocess.run", return_value=fake_proc) as run_mock:
+        res = default_orca_invoker(BOT_BY_ID["A1"], "postclose_1515", "2026-12-14", "hello headless")
     assert res["dispatched"] is True
-    assert res["orca_name"] == "AShare-A1"
-    assert res["chat_id"] == "chat-home-open"
-    assert run_mock.call_count == 2
-    assert run_mock.call_args_list[0].args[0] == ["orca", "bot", "chats", "--bot", "AShare-A1", "--json"]
-    assert run_mock.call_args_list[1].args[0] == [
-        "orca",
-        "agent",
-        "send",
-        "orca_session_id:chat-home-open",
-        "hello headless",
-        "--json",
-    ]
+    assert res["chat_mode"] == "new"
+    assert res["chat_id"] == "chat-fresh-456"
+    assert res["sender_handle"] == "term_tapelock_scheduler"
+    cmd = run_mock.call_args.args[0]
+    _assert_new_chat_cmd(cmd, "[TapeLock postclose_1515] 2026-12-14 A1")
+    assert cmd[-2:] == ["--from", "term_tapelock_scheduler"]
+    assert run_mock.call_args.kwargs["input"] == "hello headless"
+
+
+def _fetch_bot_run_row(shadow_db: Path, bot_id: str) -> tuple[str, str, dict[str, Any]]:
+    with closing(sqlite3.connect(str(shadow_db))) as conn:
+        row = conn.execute(
+            "SELECT status, error, response_json FROM bot_window_runs WHERE trade_date='2026-12-14' AND bot_id=?",
+            (bot_id,),
+        ).fetchone()
+    return str(row[0]), str(row[1]), json.loads(row[2])
+
+
+def test_run_bot_window_headless_records_chat_id_and_handles_cli_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORCA_TERMINAL_HANDLE", raising=False)
+    shadow_db = tmp_path / "shadow.db"
+    ok_proc = subprocess.CompletedProcess(
+        args=["orca"], returncode=0, stdout=json.dumps({"ok": True, "result": {"messageId": "msg_1", "chat_id": "chat-a1-win"}}), stderr=""
+    )
+    err_proc = subprocess.CompletedProcess(args=["orca"], returncode=1, stdout="", stderr="error: runtime_error: bot offline")
+    with mock.patch("tapelock.bot_runner.subprocess.run", side_effect=[ok_proc, err_proc]):
+        res = run_bot_window("morning_0820", shadow_db, trade_date="2026-12-14", bot_ids=["A1", "A2"], allow_non_trading_day=True)
+    assert res["ok"] is False
+    assert res["invoked"] == ["A1"]
+    assert res["failed"] == ["A2"]
+    s1, _, resp1 = _fetch_bot_run_row(shadow_db, "A1")
+    s2, err2, _ = _fetch_bot_run_row(shadow_db, "A2")
+    assert s1 == "COMPLETED"
+    assert resp1["chat_id"] == "chat-a1-win"
+    assert s2 == "FAILED"
+    assert "bot offline" in err2
 
 
 def test_cutover_ps1_task_names() -> None:
@@ -305,7 +344,8 @@ def test_cutover_ps1_orders_tasks_before_legacy_disable_and_uses_sqlite_backup()
     idx_disable = ps1_text.index("Set-ScheduledTaskState -TaskName $legacyName -State 'Disable'")
     idx_migrate = ps1_text.index("tapelock.cli")
     idx_backup = ps1_text.index("src.backup(dst)")
-    assert idx_reg < idx_disable < idx_migrate < idx_backup
+    # Wave 7A (Bug #16): shadow.db must be backed up BEFORE `tapelock migrate` rewrites it.
+    assert idx_reg < idx_disable < idx_backup < idx_migrate
     assert "Unregister-ScheduledTask" in ps1_text
 
 
@@ -325,6 +365,8 @@ def test_cutover_ps1_aborts_before_migrate_on_task_or_process_stop_failure(tmp_p
 
     ps_harness = f"""
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $log = '{log_posix}'
 function Register-ScheduledTask {{ param($TaskName, $Xml, [switch]$Force) Add-Content $log "REG:$TaskName" }}
 function Unregister-ScheduledTask {{ param($TaskName, [switch]$Confirm) Add-Content $log "UNREG:$TaskName" }}
@@ -353,7 +395,7 @@ function Stop-Process {{
 """
     proc = subprocess.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_harness],
-        capture_output=True, text=True, encoding="utf-8",
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     assert proc.returncode != 0
     assert "Run final migration" not in proc.stdout
@@ -389,6 +431,8 @@ def test_cutover_ps1_aborts_and_rolls_back_on_get_scheduled_task_permission_erro
 
     ps_harness = f"""
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $log = '{log_posix}'
 function Register-ScheduledTask {{ param($TaskName, $Xml, [switch]$Force) Add-Content $log "REG:$TaskName" }}
 function Unregister-ScheduledTask {{ param($TaskName, [switch]$Confirm) Add-Content $log "UNREG:$TaskName" }}
@@ -400,7 +444,7 @@ function Enable-ScheduledTask {{ param($TaskName) Add-Content $log "ENABLE:$Task
 """
     proc = subprocess.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_harness],
-        capture_output=True, text=True, encoding="utf-8",
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     assert proc.returncode != 0
     assert "Run final migration" not in proc.stdout

@@ -223,18 +223,19 @@ def test_sandbox_track_capital_prefix_causality_perm_and_regimes() -> None:
 
 
 def test_stage2_per_track_execution_parity_and_stale_provenance_extension(tmp_path: Path) -> None:
-    b_dates = [f"2026-07-0{d}" for d in range(1, 6)]
+    # Wave 5 lock: >= 15 independent paired sessions are required before any promotion decision.
+    b_dates = [f"2026-07-{d:02d}" for d in range(1, 17)]
     b_pass_db = tmp_path / "b_pass.db"
     _seed_track_arm(b_pass_db, "B", "b_cand", b_dates, 0.005, 0.0001, buy_price=12.0, sell_price=12.6, n_round_trips=1)
     res_b = ShadowLedger(b_pass_db).evaluate_shadow_gate("b_cand", track="B")
-    assert (res_b.gate_passed, res_b.min_sessions, res_b.round_trips_completed) == (True, 5, 1)
+    assert (res_b.gate_passed, res_b.min_sessions, res_b.round_trips_completed) == (True, 15, 1)
 
     b_cap_db = tmp_path / "b_cap.db"
     _seed_track_arm(b_cap_db, "B", "b_cand", b_dates, 0.005, 0.0001, buy_price=32.0, sell_price=33.0, n_round_trips=1)
     res_b_cap = ShadowLedger(b_cap_db).evaluate_shadow_gate("b_cand", track="B")
     assert res_b_cap.gate_passed is False and any("TRACK_B_ENTRY_PRICE_CAP_EXCEEDED" in r for r in res_b_cap.reject_reasons)
 
-    a_dates = [f"2026-07-{d:02d}" for d in range(1, 11)]
+    a_dates = [f"2026-07-{d:02d}" for d in range(1, 17)]
     a_stale_db = tmp_path / "a_stale.db"
     _seed_track_arm(a_stale_db, "A", "a_cand", a_dates, 0.004, 0.0001, n_round_trips=2, provenance_valid=False)
     res_a_stale = ShadowLedger(a_stale_db).evaluate_shadow_gate("a_cand", track="A")
@@ -243,7 +244,7 @@ def test_stage2_per_track_execution_parity_and_stale_provenance_extension(tmp_pa
     a_pass_db = tmp_path / "a_pass.db"
     _seed_track_arm(a_pass_db, "A", "a_cand", a_dates, 0.004, 0.0001, n_round_trips=2, provenance_valid=True)
     res_a_pass = ShadowLedger(a_pass_db).evaluate_shadow_gate("a_cand", track="A")
-    assert (res_a_pass.gate_passed, res_a_pass.min_sessions, res_a_pass.distinct_entry_sessions) == (True, 10, 2)
+    assert (res_a_pass.gate_passed, res_a_pass.min_sessions, res_a_pass.distinct_entry_sessions) == (True, 15, 2)
 
 
 def test_stage2_rejects_realized_exit_date_mismatch(tmp_path: Path) -> None:  # CHANGED
@@ -386,7 +387,7 @@ def test_dashboard_live_position_pct_standby_card_hero_all_and_full_n_trials(tmp
 
 
 def _setup_track_a_only_ledger(trial_db: Path, shadow_db: Path) -> None:
-    a_dates = [f"2026-07-{d:02d}" for d in range(1, 11)]
+    a_dates = [f"2026-07-{d:02d}" for d in range(1, 17)]
     _seed_track_arm(shadow_db, "A", "a_arm", a_dates, 0.004, 0.0001, n_round_trips=2)
     ledger = TrialLedger(trial_db)
     with closing(sqlite3.connect(str(trial_db))) as conn, conn:
@@ -472,10 +473,13 @@ def test_blocker3_stage2_missing_provenance_capture_ts_and_rt_rules(tmp_path: Pa
     assert "VERIFIED_1440" in Path(tmp_path / "snap" / "2026-07-06.json").read_text(encoding="utf-8")
 
     b_skip_db = tmp_path / "b3_skip.db"
-    _seed_b_skip_rt_db(b_skip_db, b_dates)
+    long_dates = [f"2026-07-{d:02d}" for d in range(1, 17)]
+    _seed_b_skip_rt_db(b_skip_db, long_dates)
     res_skip = ShadowLedger(b_skip_db).evaluate_shadow_gate("b_arm", track="B")
-    assert res_skip.gate_passed is False
-    assert "TRACK_B_EXIT_NOT_NEXT_ELIGIBLE_SESSION" in "\n".join(res_skip.reject_reasons)
+    # Wave 4 removed the blanket 1-day Track B hold ban: a round trip is validated by the
+    # price cap, fee parity and slippage envelope instead of a T-1 restriction.
+    assert res_skip.gate_passed is True
+    assert "TRACK_B_EXIT_NOT_NEXT_ELIGIBLE_SESSION" not in "\n".join(res_skip.reject_reasons)
 
 
 def _setup_b4_scheduler(tmp_path: Path, hour_box: list[int]) -> tuple[TrialLedger, DailyScheduler, Path]:

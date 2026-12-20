@@ -292,8 +292,14 @@ def test_mcp_refiner_sandbox_trial_ledger_and_postmortem(tmp_path: Path):
 
 
 def _checkpoint_and_strip_wal(db_path: Path) -> None:
+    """Freeze the fixture into a sidecar-free snapshot (journal_mode=DELETE in the DB header).
+
+    Wave 5 reverted the dashboard/intel ``immutable=1`` reader (it would miss live WAL writes),
+    so the fixture itself must be non-WAL for the "no new files appeared" assertion to hold.
+    """
     with closing(sqlite3.connect(db_path)) as c:
         c.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        c.execute("PRAGMA journal_mode=DELETE;")
     for sfx in ("-wal", "-shm"):
         Path(str(db_path) + sfx).unlink(missing_ok=True)
 
@@ -840,7 +846,10 @@ def test_cctv_fallback_rejects_dates_in_title_that_conflict_with_href(monkeypatc
         for i, title in enumerate(titles)
     )
     monkeypatch.setattr(intel_mod.requests, "get", lambda *_, **_kw: SimpleNamespace(status_code=200, content=html.encode()))
-    assert [item["title"] for item in collect_cctv_briefing("2026-12-06")] == [titles[3]]
+    # Wave 7A (Bug #17): only the headline's broadcast-date prefix is authoritative. A conflicting
+    # prefix (dates[0..2]) still drops the item, while `20261206 / 20261205` keeps its matching
+    # broadcast date and merely mentions a historical date in the copy.
+    assert [item["title"] for item in collect_cctv_briefing("2026-12-06")] == [titles[3], titles[4]]
 
 
 def test_scheduler_skips_national_day_holiday_even_when_weekday(tmp_path: Path):

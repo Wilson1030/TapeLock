@@ -31,6 +31,9 @@ from tapelock.shadow import LiveQuote
 from tapelock.universe import DEFAULT_BUY_FEE_CASH_BUFFER
 
 _DEFAULT_SLIPPAGE_RATE = 0.0015
+# Canonical Passive Null benchmark shape shared by the live rebalancer and the L3 backtest.
+PASSIVE_NULL_MAX_POSITIONS_A = 5
+PASSIVE_NULL_REBALANCE_INTERVAL_DAYS = 20
 
 
 def _coerce_position(canon: str, raw: Any, trade_date: str) -> Optional[PositionState]:
@@ -333,9 +336,9 @@ def generate_passive_null_orders(
     portfolio: Any,
     market_bars: Dict[str, Any],
     *,
-    rebalance_interval_days: int = 20,
+    rebalance_interval_days: int = PASSIVE_NULL_REBALANCE_INTERVAL_DAYS,
     last_rebalance_date: Optional[str] = None,
-    max_positions_a: int = 5,
+    max_positions_a: int = PASSIVE_NULL_MAX_POSITIONS_A,
 ) -> List[Any]:
     """Generate deterministic passive_null benchmark rebalance orders (sells before buys)."""
     dt = normalize_date_str(trade_date)

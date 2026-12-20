@@ -12,6 +12,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html
 import json
+import logging
+import os
 from itertools import groupby  # CHANGED
 import math
 from pathlib import Path
@@ -26,6 +28,7 @@ from tapelock.intel import classify_cninfo_announcement, cninfo_direction_label,
 from tapelock.rules import get_regime_schedule, q2  # CHANGED
 
 BJT = timezone(timedelta(hours=8))
+logger = logging.getLogger(__name__)
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -124,9 +127,39 @@ def _render_markdown(text: str) -> str:  # CHANGED
     return "".join(_markdown_group_html(tag, [value for _, value in group]) for tag, group in groups)
 
 
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively coerce NaN/Infinity/None-ish leaves into JSON-safe values.
+
+    ``json.dumps(..., allow_nan=False)`` raises on float NaN/Inf, so any value coming from
+    pandas/numpy (NaN in a NAV row, inf sigma) must be normalized before serialization.
+    """
+    if obj is None or isinstance(obj, (str, bool, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_sanitize_json_value(v) for v in obj]
+    try:
+        import numpy as _np  # local import: numpy is optional at import time
+        if isinstance(obj, _np.generic):
+            return _sanitize_json_value(obj.item())
+        if isinstance(obj, _np.ndarray):
+            return [_sanitize_json_value(v) for v in obj.tolist()]
+    except Exception:
+        pass
+    if isinstance(obj, Decimal):
+        f = float(obj)
+        return f if math.isfinite(f) else None
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    return obj
+
+
 def _safe_json_for_script(obj: Any) -> str:
     """Serialize JSON safely for inline <script> embedding (blocks </script> breakout XSS)."""
-    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(_sanitize_json_value(obj), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return (
         raw.replace("\x00", "")
         .replace("&", "\\u0026")
@@ -228,13 +261,24 @@ class DashboardState:
         return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
 
 
+def _sqlite_ro_uri(resolved: Path) -> str:
+    """Plain read-only URI. NEVER pin ``immutable=1`` on a live database.
+
+    Production ``shadow.db`` runs in WAL mode; an ``immutable=1`` reader ignores the WAL and
+    can return stale (or torn) snapshots while a writer is committing. ``mode=ro`` alone lets
+    SQLite read WAL frames normally. Sidecar-free behaviour for static snapshots is a property
+    of the snapshot itself (journal_mode=DELETE), not of the reader.
+    """
+    return f"{resolved.as_uri()}?mode=ro"
+
+
 def _connect_sqlite_ro(db_path: Optional[Path]) -> Optional[sqlite3.Connection]:
     if db_path is None:
         return None
     resolved = Path(db_path).resolve()
     if not resolved.exists():
         return None
-    uri = f"{resolved.as_uri()}?mode=ro"
+    uri = _sqlite_ro_uri(resolved)
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn
@@ -573,6 +617,40 @@ def _read_shadow_track_gates(conn: sqlite3.Connection, nav_rows: Sequence[sqlite
     }
 
 
+def _read_rule_leaderboard(conn: sqlite3.Connection, limit: int = 5) -> List[Dict[str, Any]]:
+    """Read-only arena rule_id leaderboard ranked by excess PnL over the arena average trade."""
+    try:
+        has_rt = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shadow_realized_trades'").fetchone()
+        if has_rt is None:
+            return []
+        base = conn.execute("SELECT AVG(net_pnl) AS avg_pnl, COUNT(*) AS n FROM shadow_realized_trades").fetchone()
+        avg_pnl = float(base["avg_pnl"] or 0.0) if base is not None else 0.0
+        has_orders = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shadow_orders'").fetchone()
+        if has_orders is not None:
+            rows = conn.execute(
+                "SELECT COALESCE(NULLIF(o.rule_id, ''), 'untagged') AS rule_id, COUNT(*) AS closed_trades, "
+                "SUM(rt.net_pnl) AS total_net_pnl FROM shadow_realized_trades rt "
+                "LEFT JOIN shadow_orders o ON o.order_id = rt.sell_order_id GROUP BY 1"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT 'untagged' AS rule_id, COUNT(*) AS closed_trades, SUM(net_pnl) AS total_net_pnl FROM shadow_realized_trades"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    board: List[Dict[str, Any]] = []
+    for r in rows:
+        closed = int(r["closed_trades"] or 0)
+        total = float(r["total_net_pnl"] or 0.0)
+        board.append({
+            "rule_id": str(r["rule_id"] or "untagged"), "closed_trades": closed,
+            "total_net_pnl": round(total, 2),
+            "excess_pnl": round(total - closed * avg_pnl, 2),
+        })
+    board.sort(key=lambda r: (-r["excess_pnl"], -r["closed_trades"], r["rule_id"]))
+    return board[: max(1, int(limit))]
+
+
 def _read_shadow_snapshot(conn: sqlite3.Connection, trade_date_ref: str) -> Dict[str, Any]:
     conn.execute("BEGIN")
     arms = conn.execute("SELECT * FROM shadow_arms ORDER BY track, arm_id").fetchall()
@@ -589,6 +667,7 @@ def _read_shadow_snapshot(conn: sqlite3.Connection, trade_date_ref: str) -> Dict
         "mean_shortfall_bps": float(sb["avg_sbps"]) if sb and sb["avg_sbps"] is not None else None,
         "recent_orders": [dict(o) for o in orders],
         "positions": positions, "closed_trades": closed,
+        "rule_leaderboard": _read_rule_leaderboard(conn),
         **gate_meta,
     }
 
@@ -598,6 +677,7 @@ def _load_shadow_summary(shadow_db: Optional[Path], trade_date_ref: str) -> Dict
         "connected": False, "sessions_completed": 0, "min_sessions": 10,
         "tracks": {}, "nav_series": {}, "mean_shortfall_bps": None, "recent_orders": [],
         "positions": [], "closed_trades": [],
+        "rule_leaderboard": [],
         "track_gates": {
             "A": {"sessions": 0, "target_sessions": 10, "round_trips": 0, "distinct_entries": 0, "target_round_trips": 2},
             "B": {"sessions": 0, "target_sessions": 5, "round_trips": 0, "distinct_entries": 0, "target_round_trips": 1},
@@ -1047,8 +1127,12 @@ def _query_duckdb_lake_stats(
     try:
         con = duckdb.connect(str(duck_path), read_only=True)
         _read_duckdb_tables(con, base, min_cal_date=f"{cutoff.year - 1}-01-01")
-        _read_lake_holdings(con, base["table_counts"], positions, research, cutoff, closed_trades, recent_orders)
         base["connected"] = True
+        try:
+            # Holdings hydration must never flip the lake connection badge to disconnected.
+            _read_lake_holdings(con, base["table_counts"], positions, research, cutoff, closed_trades, recent_orders)
+        except Exception:
+            logger.warning("lake holdings hydration failed for %s", duck_path, exc_info=True)
         if base["last_sync_status"] == "未连接":
             base["last_sync_status"] = "健康"
     except Exception:
@@ -1319,9 +1403,14 @@ def _read_funnel_evals(conn: sqlite3.Connection, tbls: set[str]) -> Tuple[Dict[s
             m = {}
         entry = {"passed": bool(int(r["passed"])), "metrics": m if isinstance(m, dict) else {}, "evaluated_at": str(r["evaluated_at"] or "")}
         if stg in ("sandbox_l2", "L2_BACKTEST"):
-            l2_map[sid] = entry
+            prev = l2_map.get(sid)
+            # Never let a metrics-less later row wipe an earlier verdict's oos_days/metrics.
+            if prev is None or entry["metrics"] or not prev["metrics"]:
+                l2_map[sid] = entry
         elif stg in ("judge_l3", "L3_JUDGE"):
-            l3_map[sid] = entry
+            prev = l3_map.get(sid)
+            if prev is None or entry["metrics"] or not prev["metrics"]:
+                l3_map[sid] = entry
     return l2_map, l3_map
 
 
@@ -1587,7 +1676,11 @@ def load_dashboard_state(
 def _fmt_rmb(val: Any) -> str:
     if val is None:
         return "—"
-    return f"¥{float(val):,.2f}"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "—"
+    return f"¥{num:,.2f}" if math.isfinite(num) else "—"
 
 
 def _fmt_cn_turnover(val: Any) -> str:
@@ -1616,7 +1709,12 @@ def _fmt_cn_turnover(val: Any) -> str:
 def _fmt_pct(val: Any, *, signed: bool = True) -> str:
     if val is None:
         return "—"
-    num = float(val) * 100.0
+    try:
+        num = float(val) * 100.0
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(num):
+        return "—"
     return f"{num:+.2f}%" if signed else f"{num:.2f}%"
 
 
@@ -1633,9 +1731,13 @@ def _fmt_hurdle(val: Any) -> str:
 
 
 def _pnl_class(val: Optional[float]) -> str:
-    if val is None or abs(val) < 1e-12:
+    try:
+        num = None if val is None else float(val)
+    except (TypeError, ValueError):
         return "neutral"
-    return "gain" if val > 0 else "loss"
+    if num is None or not math.isfinite(num) or abs(num) < 1e-12:
+        return "neutral"
+    return "gain" if num > 0 else "loss"
 
 
 def _as_map(val: Any) -> Mapping[str, Any]:
@@ -1806,12 +1908,12 @@ GLOSSARY: Dict[str, Dict[str, str]] = {
     "PBO": {
         "what": "Probability of Backtest Overfitting（回测过拟合概率），基于组合对称交叉验证测算样本内最优策略在样本外落入后半区的概率。",
         "purpose": "在 L2 沙盒阶段识别参数过拟合风险，防止仅适配历史噪音的策略进入 L3 盲测。",
-        "standard": "越接近 0 越好；TapeLock 默认 L2 门禁要求 ≤ 0.20（严控档 ≤ 0.15），高于阈值即判过拟合。",
+        "standard": "越接近 0 越好；TapeLock 默认 L2 门禁要求 ≤ 0.50（至少 4 条独立真实策略且满足 8 个有效区块，否则置空不否决），高于 0.50 即判过拟合。",
     },
     "J(π)": {
-        "what": "策略 π 相对基准（passive_null 与 incumbent）的配对净对数增长率下界，已扣除双边交易成本与滑点。",
-        "purpose": "作为 L3 一次性盲测锁箱的核心晋级目标函数，裁决候选策略是否具备真实样本外增量复合收益。",
-        "standard": "J(π) > 0 才具备胜出资格，且须在扣费与压力测试下同时跑赢主板被动基准与现任冠军。",
+        "what": "策略 π 相对基准（passive_null 与 incumbent）的配对净对数增长率下界，已扣除双边交易成本与滑点（用于旧版 L3 兼容校验及实时影子晋级比较）。",
+        "purpose": "衡量样本外相对基准与现金的增量复合收益；新版 L3 盲测已改用单一可执行同轨基准的劣化 e-process 检验，不再以 J(π) > 0 作为新版锁箱前提。",
+        "standard": "旧版 L3 记录与实时影子配对比较要求 J(π) > 0；新版 L3 盲测在 cap100_slip15 下仅检验单一基准劣化 e-process（α = 0.01）。",
     },
     "AST / 因果 / 置换": {
         "what": "L1 静态代码安全与信号合法性三联检：AST 语法树白名单审查、前缀因果性（无未来函数）校验与标的置换不变性检验。",
@@ -1824,9 +1926,9 @@ GLOSSARY: Dict[str, Dict[str, str]] = {
         "standard": "多折样本外累计收益与均值夏普稳定为正，且各折间方差受控、无单一极端年份驱动。",
     },
     "一次性盲测锁箱": {
-        "what": "Single-burn Cohort Lockbox：每批 60 个交易日严格封存的盲测队列，只写不改（append-only），每条策略仅允许核销一次。",
-        "purpose": "防止对同一批样本外数据反复调参偷看，保证 L3 晋级裁决的独立性与可审计性。",
-        "standard": "单次核销通过配对 J(π) 与 α-spending 检验后方可晋级；失败即永久消耗该批次配额。",
+        "what": "Single-burn Cohort Lockbox：恰为 60 个交易日严格封存的盲测窗口，只写不改（append-only），按 (strategy_family, track) 原子化一次性核销并保留全局窗口重叠保护。",
+        "purpose": "防止对同一批样本外数据反复调参偷看或换哈希重放，保证 L3 晋级裁决的独立性与可审计性。",
+        "standard": "新版 L3 在 cap100_slip15 下对单一可执行同轨基准执行劣化 e-process（α = 0.01，阈值 100.0，无 DSR/4×2 LCB，不造模拟滑点缺口流）；NO_TRADES 与 B 轨正向不可行证据不烧箱，旧版收据保留原版本校验。",
     },
     "每周配额": {
         "what": "按 ISO 自然周动态调节的 L3 盲测预算上限，区分冷启动期（2/6）与稳态期（1/3），且每批锁箱最多容纳 3 次试错。",
@@ -1834,14 +1936,14 @@ GLOSSARY: Dict[str, Dict[str, str]] = {
         "standard": "冷启动单策略 2 次/周、全局 6 次/周；进入稳态后收紧至单策略 1 次/周、全局 3 次/周，超出自动排队。",
     },
     "e-process": {
-        "what": "基于三路实时监控流（收益衰减、执行滑点偏移、风控异常）的任意时刻有效序贯检验护栏。",
-        "purpose": "在影子盘或实盘运行中持续监测策略是否失效，一旦拒绝零假设立即触发自动降级保护。",
-        "standard": "处于 ACTIVE 为正常；任一监控流突破安全边界即自动降级为 DEMOTED_SELL_ONLY（只卖不买）。",
+        "what": "任意时刻有效序贯检验：新版 L3 盲测使用单一基准劣化流（vs_benchmark，α = 0.01）；实时影子盘护栏保留三路监控流（vs_cash、vs_passive_null、excess_adverse_cost，α = 0.01）。",
+        "purpose": "在 L3 盲测中判定策略是否相对同轨基准显著劣化，在影子/实盘中持续监测失效并触发自动降级保护。",
+        "standard": "L3 单流阈值 100.0（未触发且轨迹完整有效方可绑入影子）；影子三流阈值 300.0（任一流突破即降级为 DEMOTED_SELL_ONLY）。",
     },
     "passive_null": {
-        "what": "无 Alpha 的 A 股主板被动基准对照账户（被动跟踪主板标的并遵守相同 T+1 与涨跌停物理约束）。",
-        "purpose": "作为所有主动策略的零假设参照系，剥离市场 Beta 涨跌，检验策略是否真正产生超额收益。",
-        "standard": "候选与冠军策略在扣费与滑点后的净收益及 J(π) 均需显著跑赢 passive_null。",
+        "what": "无 Alpha 的 A 股主板被动基准对照账户（A 轨多票流动性篮子；B 轨先过滤买价与涨停价 ≤ 29.50 元再按流动性取单槽，遵守相同 T+1 与涨跌停物理约束）。",
+        "purpose": "作为同轨可执行零假设参照系，剥离市场 Beta 涨跌；新版 L3 在 cap100_slip15 下仅与该同轨基准进行劣化 e-process 比较。",
+        "standard": "新版 L3 允许熊市相对跑赢但绝对收益为负；旧版 L3 与影子盘仍保留原配对比较规则。",
     },
     "incumbent / challenger": {
         "what": "现任冠军（incumbent）为当前主执行策略；影子挑战者（challenger）为通过 L3 后在影子盘并行赛马的候选策略。",
@@ -2170,6 +2272,40 @@ def _find_challenger_book(track_a: Mapping[str, Any], arms: Mapping[str, Any]) -
     return _find_challenger_entry(track_a, arms)[1]
 
 
+def _has_real_nav_history(nav_map: Mapping[str, Any], key: str) -> bool:
+    pts = _as_seq(nav_map.get(key))
+    real_pts = [
+        p for p in pts
+        if isinstance(p, Mapping) and str(p.get("settle_quality") or "").upper() != "BOOK_MARK"
+    ]
+    return len(real_pts) > 1
+
+
+def _real_track_a_arms(track_a: Mapping[str, Any], nav_map: Mapping[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in track_a.items():
+        if k in ("incumbent", "passive_null", "cash"):
+            continue
+        if _has_real_nav_history(nav_map, f"A:{k}"):
+            out[k] = v
+    return out
+
+
+def _resolve_incumbent_arm(
+    track_a: Mapping[str, Any], arms: Mapping[str, Any], nav_map: Mapping[str, Any],
+) -> tuple[str, Mapping[str, Any]]:
+    inc = _as_map(track_a.get("incumbent") or arms.get("A:incumbent"))
+    if not track_a:
+        return "incumbent", inc
+    if not inc:
+        return _pick_track_a_fallback(track_a)
+    if not _has_real_nav_history(nav_map, "A:incumbent"):
+        real_a = _real_track_a_arms(track_a, nav_map)
+        if real_a:
+            return _pick_track_a_fallback(real_a)
+    return "incumbent", inc
+
+
 def _extract_shadow_overview(sh: Mapping[str, Any], bound_arms: Optional[set[str]] = None) -> Dict[str, Any]:
     raw_sess = sh.get("sessions_completed")
     sessions = int(raw_sess if raw_sess is not None else sh.get("sessions", 0))
@@ -2179,10 +2315,7 @@ def _extract_shadow_overview(sh: Mapping[str, Any], bound_arms: Optional[set[str
     gate_b = _as_map(track_gates.get("B"))
     track_a = _as_map(_as_map(sh.get("tracks")).get("A"))
     arms = _as_map(sh.get("arms"))
-    inc = _as_map(track_a.get("incumbent") or arms.get("A:incumbent"))
-    inc_key = "incumbent"
-    if not inc and track_a:
-        inc_key, inc = _pick_track_a_fallback(track_a)
+    inc_key, inc = _resolve_incumbent_arm(track_a, arms, _as_map(sh.get("nav_series")))
     null_arm = _as_map(track_a.get("passive_null") or arms.get("A:passive_null"))
     chall_key, chall_book = _find_challenger_entry(track_a, arms, bound_arms=bound_arms)
     return {
@@ -2345,21 +2478,23 @@ def _ticker_held_items(state: DashboardState, lookup: Mapping[str, str]) -> tupl
     return items, seen
 
 
+# Symbol-only watchlist seeds. Wave 4 removed the fabricated prices/percentages that used to be
+# rendered as if they were live quotes; a code without a real quote shows an em dash instead.
 _DEFAULT_WATCHLIST = (
-    ("600519", "贵州茅台", 1485.20, 0.0297),
-    ("600030", "中信证券", 25.50, 0.0546),
-    ("600036", "招商银行", 39.28, 0.0436),
-    ("601318", "中国平安", 59.82, 0.0393),
-    ("000858", "五粮液", 126.45, -0.0329),
-    ("600900", "长江电力", 27.48, 0.0242),
-    ("002415", "海康威视", 29.86, -0.0429),
-    ("601398", "工商银行", 6.24, 0.0256),
-    ("601166", "兴业银行", 18.62, -0.0133),
-    ("000001", "平安银行", 11.88, 0.0404),
-    ("600276", "恒瑞医药", 48.90, 0.0185),
-    ("601899", "紫金矿业", 17.64, 0.0268),
-    ("000333", "美的集团", 72.15, 0.0112),
-    ("600887", "伊利股份", 29.40, -0.0085),
+    ("600519", "贵州茅台"),
+    ("600030", "中信证券"),
+    ("600036", "招商银行"),
+    ("601318", "中国平安"),
+    ("000858", "五粮液"),
+    ("600900", "长江电力"),
+    ("002415", "海康威视"),
+    ("601398", "工商银行"),
+    ("601166", "兴业银行"),
+    ("000001", "平安银行"),
+    ("600276", "恒瑞医药"),
+    ("601899", "紫金矿业"),
+    ("000333", "美的集团"),
+    ("600887", "伊利股份"),
 )
 
 
@@ -2375,12 +2510,13 @@ def _ticker_watchlist_items(state: DashboardState, seen: set[str], lookup: Mappi
                 "code": code, "name": _resolve_stock_name(w.get("name"), sym, code, lookup),
                 "price": _pick(w, "live_price", "price", "last"), "pct": w.get("pct"), "spark": w.get("spark"),
             })
-    for code, name, px, pct in _DEFAULT_WATCHLIST:
+    for code, name in _DEFAULT_WATCHLIST:
         if len(seen) >= 14:
             break
         if code not in seen:
             seen.add(code)
-            extra.append({"code": code, "name": name, "price": px, "pct": pct, "spark": None})
+            # No fabricated quote: price/pct stay empty until a real quote exists.
+            extra.append({"code": code, "name": name, "price": None, "pct": None, "spark": None})
     return extra
 
 
@@ -3029,6 +3165,18 @@ def _render_track_b_micro_pane(
         </div>"""
 
 
+def _guardrail_state_label_zh(state: Any) -> str:
+    """Human label for the guardrail state, distinguishing fail-closed UNMONITORED from demotion."""
+    st = str(state or "ACTIVE").strip().upper()
+    if st == "ACTIVE":
+        return "e-process 正常"
+    if st == "UNMONITORED":
+        return "护栏未监控(缺基准臂)"
+    if st == "RISK_BLOCKED":
+        return "风险阻断(数据异常)"
+    return "护栏只卖降级"
+
+
 def _render_track_a_micro_pane(
     sh: Mapping[str, Any], ta: Mapping[str, Any], ov: Mapping[str, Any], a_bots: Sequence[Mapping[str, Any]],
 ) -> str:
@@ -3039,7 +3187,7 @@ def _render_track_a_micro_pane(
     slip_txt = f"实测滑点 {float(sbps):+.2f} bps · 包络 ≤ 15 bps" if sbps is not None else "滑点包络 ≤ 15 bps"
     guard_a = _as_map(_as_map(sh.get("guardrails")).get("A"))
     guard_ok = str(guard_a.get("state") or "ACTIVE") == "ACTIVE"
-    guard_lbl = "e-process 正常" if guard_ok else "护栏只卖降级"
+    guard_lbl = _guardrail_state_label_zh(guard_a.get("state"))
     guard_cls = " pass" if guard_ok else " active"
     tgt_a = max(1, int(ov.get("target_a", 10)))
     sess_a = int(ov.get("sessions_a", 0))
@@ -3309,6 +3457,130 @@ def _hero_focus_label(state: DashboardState, inc_key: str, labels: Mapping[str, 
     return f"全部策略 · {resolved}"
 
 
+def _exec_track_leader(tracks: Mapping[str, Any], tr: str) -> Dict[str, Any]:
+    arms = _as_map(_as_map(tracks).get(tr))
+    best_arm, best_ret = "", None
+    for aid, info in arms.items():
+        try:
+            ret = float(_as_map(info).get("cum_return"))
+        except (TypeError, ValueError):
+            continue
+        if best_ret is None or ret > best_ret:
+            best_arm, best_ret = str(aid), ret
+    return {"arm_id": best_arm, "leader": f"{tr}:{best_arm}" if best_arm else "",
+            "cum_return": round(best_ret, 6) if best_ret is not None else None}
+
+
+def _exec_guardrail_alerts(guardrails: Mapping[str, Any]) -> List[str]:
+    alerts: List[str] = []
+    for tr in ("A", "B"):
+        st = str(_as_map(guardrails.get(tr)).get("state") or "").upper()
+        if st and st != "ACTIVE":
+            alerts.append(f"TRACK_{tr}_GUARDRAIL:{st}")
+    return alerts
+
+
+def _exec_funnel_counts(cands: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    l3_passed = sum(1 for c in cands if _as_map(_as_map(c).get("l3")).get("passed"))
+    synth = sum(1 for c in cands if str(_as_map(c).get("source") or "").lower() not in ("", "seed", "seeds"))
+    return {"l3_passed": l3_passed, "s1_synthesized_candidates": synth}
+
+
+def _exec_funnel_status(state: DashboardState) -> Dict[str, Any]:
+    funnel = _as_map(state.strategy_funnel)
+    summary = _as_map(funnel.get("summary"))
+    cands = _as_seq(funnel.get("candidates"))
+    alerts = _exec_guardrail_alerts(_as_map(_as_map(state.shadow_summary).get("guardrails")))
+    counts = _exec_funnel_counts(cands)
+    total = int(summary.get("total_candidates") or len(cands))
+    if total == 0:
+        alerts.append("FUNNEL_IDLE_NO_CANDIDATES")
+    return {"status": "GREEN" if not alerts else "AMBER",
+            "l2_passed": int(summary.get("l2_passed_count") or 0),
+            "l3_passed": counts["l3_passed"], "candidates_total": total,
+            "s1_synthesized_candidates": counts["s1_synthesized_candidates"], "alerts": alerts}
+
+
+def _build_exec_daily_card(state: DashboardState) -> Dict[str, Any]:
+    """Wave 7B 30-second executive daily card: 4 compact high-signal metrics."""
+    sh = _as_map(state.shadow_summary)
+    tracks = _as_map(sh.get("tracks"))
+    a, b = _exec_track_leader(tracks, "A"), _exec_track_leader(tracks, "B")
+    board = _as_seq(sh.get("rule_leaderboard"))
+    top = _as_map(board[0]) if board else {}
+    funnel = _exec_funnel_status(state)
+    alerts = list(funnel["alerts"])
+    for tr_name, lead in (("A", a), ("B", b)):
+        if lead["arm_id"] and lead["cum_return"] is not None and lead["cum_return"] <= -0.05:
+            alerts.append(f"TRACK_{tr_name}_LEADER_DRAWDOWN:{lead['cum_return']:.2%}")
+    for note in _as_seq(_as_map(state.action_card_1440).get("notes")):
+        text = str(note)
+        if "STALE_QUOTE_DATE" in text or "PROMOTION_GATE_REJECTED" in text:
+            alerts.append(text)
+    return {"trade_date": state.trade_date, "track_a": a, "track_b": b,
+            "top_rule_id": dict(top) if top else None, "funnel": funnel,
+            "alerts": alerts[:8], "gating": False}
+
+
+def _exec_track_chip(track: str, lead: Mapping[str, Any]) -> str:
+    arm = str(lead.get("arm_id") or "")
+    name = _bot_name(arm, {}).replace("·大资金", "") if arm else "—"
+    ret = lead.get("cum_return")
+    cls = _pnl_class(ret)
+    return (
+        f'<span class="exec-track-item">'
+        f'<span class="exec-track-tag">{track}</span>'
+        f'<span class="exec-track-name">{_esc(name)}</span>'
+        f'<span class="exec-track-ret num {cls}">{_esc(_fmt_pct(ret))}</span>'
+        f'</span>'
+    )
+
+
+def _render_exec_daily_card(state: DashboardState) -> str:
+    card = _build_exec_daily_card(state)
+    a, b, funnel = card["track_a"], card["track_b"], card["funnel"]
+    top = _as_map(card["top_rule_id"])
+    status = str(funnel.get("status") or "GREEN").upper()
+    is_ok = status == "GREEN"
+    pill_cls = "ok" if is_ok else "warn"
+    pill_txt = "正常" if is_ok else "需关注"
+    funnel_txt = "运行正常" if is_ok else "存在告警"
+    if top:
+        excess = float(top.get("excess_pnl") or 0.0)
+        exc_cls = _pnl_class(excess)
+        top_html = (
+            f'<span class="exec-rule-id mono">{_esc(top.get("rule_id"))}</span>'
+            f'<span class="exec-rule-pnl num {exc_cls}">超额 {excess:+.2f}</span>'
+        )
+    else:
+        top_html = '<span class="muted">暂无闭环交易</span>'
+    alerts = card["alerts"]
+    alerts_full = "；".join(alerts) if alerts else "无异常"
+    alerts_txt = "；".join(alerts[:2]) if alerts else "无异常"
+    alert_cls = "exec-note is-warn" if alerts else "exec-note"
+    tracks_html = (
+        f'{_exec_track_chip("A", a)}'
+        f'<span class="exec-sep" aria-hidden="true">·</span>'
+        f'{_exec_track_chip("B", b)}'
+    )
+    return (
+        f'<section id="exec-daily-card" class="surface exec-daily-card" aria-label="30秒高管每日卡" data-status="{_esc(status)}">'
+        '<div class="exec-head">'
+        '<div class="exec-head-left">'
+        '<h2 class="exec-title">每日速览</h2>'
+        f'<span class="soft-tag exec-status-pill {pill_cls}"><i class="exec-dot" aria-hidden="true"></i>{pill_txt}</span>'
+        '</div>'
+        f'<span class="exec-date mono">{_esc(state.trade_date)}</span>'
+        '</div>'
+        '<div class="exec-grid">'
+        f'<div class="exec-metric" data-metric="track-leaders"><span class="exec-label">双轨领跑</span><div class="exec-value exec-tracks">{tracks_html}</div><span class="{alert_cls}" title="{_esc(alerts_full)}">{_esc(alerts_txt)}</span></div>'
+        f'<div class="exec-metric" data-metric="top-rule"><span class="exec-label">最佳心法条款</span><div class="exec-value exec-rule">{top_html}</div></div>'
+        f'<div class="exec-metric" data-metric="funnel"><span class="exec-label">漏斗与护栏</span><span class="exec-value exec-funnel-val {pill_cls}">{funnel_txt}</span><span class="exec-note num">L2 通过 {funnel["l2_passed"]} · L3 通过 {funnel["l3_passed"]}</span></div>'
+        f'<div class="exec-metric" data-metric="s1-candidates"><span class="exec-label">S1 合成候选</span><span class="exec-value num exec-count">{funnel["s1_synthesized_candidates"]}<span class="exec-unit">个策略</span></span></div>'
+        '</div></section>'
+    )
+
+
 def _render_hero_section(state: DashboardState) -> str:
     card = _as_map(state.action_card_1440)
     m = _extract_hero_metrics(state)
@@ -3376,6 +3648,22 @@ def _position_risk(pos: Mapping[str, Any], sym: str, code: str, sell_only_syms: 
 def _clip_reason_text(val: Any, max_len: int = 90) -> str:
     txt = str(val or "").strip()
     return txt if len(txt) <= max_len else (txt[: max_len - 1] + "…")
+
+
+# --- Wave 4 static-build payload caps -------------------------------------------------
+# The standalone HTML must stay under 512 KB; these caps bound the largest client payload
+# sections (review bodies, playbooks, macro flashes, OHLCV bars, blotter rationale text).
+STATIC_MAX_REVIEWS = 6
+STATIC_MAX_REVIEW_CHARS = 4200
+STATIC_MAX_REVIEW_TOTAL_CHARS = 30000
+STATIC_MAX_PLAYBOOK_CHARS = 12000
+STATIC_MAX_MACRO_DATES = 14
+STATIC_MAX_MACRO_ITEMS = 40
+STATIC_MAX_OHLCV_SYMBOLS = 40
+STATIC_MAX_OHLCV_BARS = 90
+STATIC_MAX_BLOTTER_RATIONALE_CHARS = 80
+STATIC_MAX_BLOTTER_ROWS = 240
+STATIC_MAX_CLOSED_ROWS = 120
 
 
 def _position_provenance(pos: Mapping[str, Any]) -> str:
@@ -4097,7 +4385,7 @@ def _render_shadow_series_item(
     last_val = _chart_value(s_pts[-1], metric)
     last_txt = f"{last_val:+.2f}%" if metric == "return" else f"¥{last_val:,.0f}"
     legend = (
-        f'<button type="button" class="legend-pill active" data-series="{_esc(key)}" data-series-cls="{cls}" aria-pressed="true">'
+        f'<button type="button" class="legend-pill" data-series="{_esc(key)}" data-series-cls="{cls}" aria-pressed="false">'
         f'<i class="legend-swatch {cls}"></i><span>{_esc(lbl)}</span><strong class="legend-val num">{_esc(last_txt)}</strong></button>'
     )
     denom = len(date_idx) - 1
@@ -4154,7 +4442,7 @@ def _render_shadow_svg(nav_series: Mapping[str, Sequence[Mapping[str, Any]]], me
     hidden = " hidden" if metric != "return" else ""
     if not active:
         return f'<div class="empty-state chart-empty" data-metric="{metric}"{hidden}>暂无该指标的净值记录。</div>'
-    return f'<div class="shadow-chart-pane" data-metric="{_esc(metric)}" data-lazy-chart="1"{hidden}></div>'
+    return f'<div class="shadow-chart-pane" data-metric="{_esc(metric)}" data-shadow-focus="ALL" data-lazy-chart="1"{hidden}></div>'
 
 
 # CHANGED: Pack structured rationale and fee breakdown fields for full-width expandable cards.
@@ -4175,7 +4463,9 @@ def _fee_breakdown_fields(row: Mapping[str, Any]) -> tuple[str, str, str, str, s
 
 def _order_fee_detail(o: Mapping[str, Any]) -> tuple[str, ...]:
     total_fee, fee_label, comm_txt, stamp_txt, transfer_txt, div_txt, fees_summary = _fee_breakdown_fields(o)
-    rationale = _clip_reason_text(_pick(o, "rationale", "reason", default=""), 360) or "—"
+    rationale = _clip_reason_text(
+        _pick(o, "rationale", "reason", default=""), STATIC_MAX_BLOTTER_RATIONALE_CHARS
+    ) or "—"
     reject = str(o.get("reject_reason") or "").strip()
     ot_raw = str(o.get("order_type") or "")
     order_type = _ORDER_TYPE_ZH.get(ot_raw.upper(), ot_raw or "—")
@@ -4691,25 +4981,8 @@ def _build_ledger_matrix_items(trials: Sequence[Mapping[str, Any]]) -> List[Dict
             "burned": bool(t.get("lockbox_burned")), "promoted": bool(t.get("promoted")),
             "gen": f"Gen {max(1, 4 - (len(items) // 6)):02d}", "real": True,
         })
-    fams = ("事件动量 v3", "均值回归 v2", "公告漂移", "动量策略 v1")
-    modes = ("全特征对齐", "纯量价特征", "纯公告事件")
-    while len(items) < 24:
-        k = len(items)
-        seed = ((k * 41 + 17) * 29) % 101
-        gen_num = max(1, 4 - (k // 6))
-        j_val = round(((seed / 100.0) - 0.34) * 0.042 * (0.55 + gen_num * 0.14), 5)
-        dsr_val = round(min(0.94, max(0.32, 0.42 + (seed / 100.0) * 0.45 + gen_num * 0.04)), 4)
-        pbo_val = round(min(0.58, max(0.11, 0.46 - (seed / 100.0) * 0.28 - gen_num * 0.02)), 3)
-        prom = j_val > 0.015 and dsr_val >= 0.86 and pbo_val <= 0.18
-        tier = "jewel-emerald" if prom else ("jewel-ice" if j_val > 0 else "jewel-slate")
-        verdict_lbl = "通过晋级" if prom else ("影子候选" if j_val > 0 else "淘汰")
-        items.append({
-            "idx": k, "seq": f"G{gen_num}-{k % 6 + 1:02d}", "cid": f"arc{seed:02x}{k:02x}f8a1"[:12],
-            "tier": tier, "verdict": verdict_lbl,
-            "fam": fams[k % len(fams)], "mode": modes[k % len(modes)],
-            "j": j_val, "dsr": dsr_val, "pbo": pbo_val,
-            "burned": False, "promoted": prom, "gen": f"Gen {gen_num:02d} · 归档", "real": False,
-        })
+    # Wave 4: no fabricated filler rows. The matrix shows only real trial-ledger rows; an
+    # arena with fewer than 24 trials renders fewer tiles instead of invented candidates.
     return items
 
 
@@ -4819,6 +5092,8 @@ def _compact_playbooks_payload(state: DashboardState, labels: Mapping[str, str])
         track = str(item.get("track") or "A")
         arm_id = str(item.get("arm_id") or "")
         content = _display_bot_text(item.get("content_md"), labels)  # CHANGED
+        if len(content) > STATIC_MAX_PLAYBOOK_CHARS:  # CHANGED: cap static payload weight
+            content = content[:STATIC_MAX_PLAYBOOK_CHARS] + "\n\n…（已截断，全文见归档）"
         out.append({
             "arm_id": arm_id,
             "track": track,
@@ -4841,7 +5116,7 @@ def _render_weekend_review_box(reviews: Sequence[Mapping[str, Any]], wk_review_i
         f'<div class="pb-weekend-box"><div class="pb-wk-head"><strong>最近周末复盘会</strong>'
         f'{wk_sw}</div>'
         f'<div class="pb-wk-head"><strong class="pb-wk-title" id="pb-wk-title">{_esc(latest.get("title") or today)}</strong>'  # CHANGED
-        f'<button type="button" class="filter-chip" id="pb-wk-read" data-review-idx="{wk_review_idx if latest else ""}"{"" if latest else " hidden"}>阅读全文</button></div>'  # CHANGED
+        f'<button type="button" class="filter-chip" id="pb-wk-read" data-review-ref="{wk_review_idx if latest else ""}"{"" if latest else " hidden"}>阅读全文</button></div>'  # CHANGED
         f'<div class="md-body" id="pb-wk-body">{latest.get("body_html") or "暂无周末复盘会归档。"}</div></div>'  # CHANGED
     )
 
@@ -5632,6 +5907,8 @@ small { font-size: 11.5px; }
   display: inline-block; max-width: 36px; opacity: 1; overflow: hidden; white-space: nowrap;
   transition: max-width 480ms var(--ease-apple), opacity 260ms ease-out;
 }
+/* EM-scaled label cap so multi-character labels (e.g. 指标说明) never truncate. */
+.glossary-nav-btn .theme-text { max-width: 4.8em; text-overflow: clip; flex: none; }
 .nav-inner.search-open .icon-btn { padding: 0; gap: 0; }
 .nav-inner.search-open .theme-text { max-width: 0; opacity: 0; }
 [data-theme="light"] .icon-sun, [data-theme="dark"] .icon-moon { display: none; }
@@ -5737,9 +6014,9 @@ small { font-size: 11.5px; }
 .hero-grad-s1 { stop-color: var(--s-col); stop-opacity: var(--hero-fill-s1); }
 .hero-grad-s2 { stop-color: var(--s-col); stop-opacity: var(--hero-fill-s2); }
 .hero-grad-s3 { stop-color: var(--s-col); stop-opacity: 0; }
-.shadow-grad-s1 { stop-color: var(--series-c1); stop-opacity: var(--shadow-fill-s1); }
-.shadow-grad-s2 { stop-color: var(--series-c1); stop-opacity: var(--shadow-fill-s2); }
-.shadow-grad-s3 { stop-color: var(--series-c1); stop-opacity: 0; }
+.shadow-grad-s1 { stop-color: var(--s-col, var(--series-c1)); stop-opacity: var(--shadow-fill-s1); }
+.shadow-grad-s2 { stop-color: var(--s-col, var(--series-c1)); stop-opacity: var(--shadow-fill-s2); }
+.shadow-grad-s3 { stop-color: var(--s-col, var(--series-c1)); stop-opacity: 0; }
 .hero-svg { display: block; width: 100%; height: auto; overflow: visible; } /* CHANGED */
 .hero-svg .chart-axis { font-size: 13px; } /* CHANGED */
 .hero-area { pointer-events: none; opacity: 0; transition: opacity 220ms var(--ease-out); }
@@ -6335,6 +6612,51 @@ td.gain small, td.loss small { color: inherit; opacity: 0.9; display: block; mar
 .strip-arc { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; }
 .strip-val { font-size: 25px; font-weight: 600; letter-spacing: -0.03em; color: var(--ink); line-height: 1.18; }
 
+/* Compact 30-Second Executive Daily Strip */
+.exec-daily-card { margin-bottom: 16px; }
+.exec-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 11px 24px; border-bottom: 1px solid var(--hairline-soft);
+}
+.exec-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.exec-title { font-size: 12.5px; font-weight: 600; letter-spacing: 0.01em; color: var(--text-muted); line-height: 1.3; }
+.exec-status-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px;
+  font-size: 11px; font-weight: 500; line-height: 1.4;
+}
+.exec-status-pill.ok { color: var(--text); }
+.exec-status-pill.warn {
+  background: var(--flag-amber-soft); color: var(--flag-amber);
+  box-shadow: inset 0 0 0 1px var(--flag-amber-ring);
+}
+.exec-dot { width: 5.5px; height: 5.5px; border-radius: 50%; flex: none; background: var(--ink); opacity: 0.72; }
+.exec-status-pill.warn .exec-dot { background: var(--flag-amber); opacity: 1; }
+.exec-date { font-size: 11.5px; color: var(--text-faint); white-space: nowrap; }
+.exec-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 16px 24px; }
+.exec-metric { display: flex; flex-direction: column; gap: 5px; padding-right: 18px; min-width: 0; }
+.exec-metric + .exec-metric { border-left: 1px solid var(--hairline); padding-left: 20px; }
+.exec-metric:last-child { padding-right: 0; }
+.exec-label { font-size: 11.5px; font-weight: 500; color: var(--text-muted); line-height: 1.3; }
+.exec-value { font-size: 16px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); line-height: 1.3; min-width: 0; }
+.exec-tracks { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; font-size: 14px; }
+.exec-track-item { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; }
+.exec-track-tag {
+  font-size: 10.5px; font-weight: 600; color: var(--text-muted);
+  padding: 1px 5px; border-radius: 5px; background: var(--seg-bg);
+  box-shadow: inset 0 0 0 1px var(--hairline-soft); line-height: 1.35;
+}
+.exec-track-name { font-size: 12.5px; font-weight: 500; color: var(--text); max-width: 78px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.exec-track-ret { font-size: 14px; font-weight: 600; white-space: nowrap; }
+.exec-sep { color: var(--text-faint); font-weight: 400; }
+.exec-rule { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
+.exec-rule-id { font-size: 14px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.exec-rule-pnl { font-size: 13px; font-weight: 600; white-space: nowrap; }
+.exec-funnel-val.warn { color: var(--flag-amber); }
+.exec-count { font-size: 20px; letter-spacing: -0.03em; line-height: 1.15; }
+.exec-unit { font-size: 12px; font-weight: 500; color: var(--text-muted); margin-left: 5px; letter-spacing: 0; }
+.exec-note { font-size: 11.5px; color: var(--text-faint); line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.exec-note.is-warn { color: var(--flag-amber); }
+
 /* Shadow Arena Multi-Strategy Luminous Chart & Custom Apple Glass Date Picker */
 .date-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .date-toolbar .seg-mini-btn, .date-toolbar .seg-mini-btn.active, .date-toolbar .seg-mini-btn.active:hover, .date-toolbar .seg-mini-btn.active:focus-visible { font-weight: 700; }
@@ -6406,14 +6728,23 @@ td.gain small, td.loss small { color: inherit; opacity: 0.9; display: block; mar
 .chart-legend { display: flex; flex-wrap: wrap; gap: 8px; padding: 15px 26px 4px; }
 .legend-pill {
   display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px; border-radius: 9999px;
-  background: var(--seg-bg); color: var(--text); font-size: 12px; box-shadow: var(--seg-rim);
-  transition: opacity 160ms ease, background-color 150ms ease, transform 120ms var(--ease-out);
+  background: var(--seg-bg); color: var(--text-muted); font-size: 12px; font-weight: 500;
+  transition: opacity 160ms ease, background-color 150ms ease, color 150ms ease, box-shadow 150ms ease, transform 120ms var(--ease-out);
 }
 .legend-pill:active { transform: scale(0.97); }
-.legend-pill:not(.active) { opacity: 0.36; }
+.legend-pill.active, .legend-pill.focused {
+  background: var(--surface-active); color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--hairline-strong);
+}
+.legend-pill.active .legend-val, .legend-pill.focused .legend-val { color: var(--ink); }
+.shadow-chart-pane:not([data-shadow-focus="ALL"]) .legend-pill:not(.active):not(.legend-pill-all) { opacity: 0.56; }
 .legend-swatch { width: 11px; height: 3.5px; border-radius: 9999px; background: var(--s-col); flex: none; }
+.legend-swatch.series-all {
+  background: conic-gradient(from 40deg, var(--series-inc), var(--series-c1), var(--series-c2), var(--series-bench), var(--series-inc));
+  box-shadow: 0 0 0 1px var(--hairline-strong);
+}
 .legend-swatch.series-cash { background: transparent; border-top: 2px dashed var(--series-cash); height: 0; }
-.legend-val { color: var(--ink); font-size: 12px; }
+.legend-val { color: var(--text); font-weight: 600; font-size: 12px; }
 
 .svg-chart-wrap { position: relative; padding: 6px 20px 20px; }
 .svg-chart { display: block; width: 100%; height: auto; max-height: 368px; overflow: visible; }
@@ -6422,7 +6753,9 @@ td.gain small, td.loss small { color: inherit; opacity: 0.9; display: block; mar
 .chart-axis { fill: var(--text-muted); font-size: 11.5px; }
 .chart-crosshair { fill: none; stroke: var(--hairline-strong); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
 .series-group, .chart-area { transition: opacity 180ms var(--ease-out); }
-.series-group.muted-series, .chart-area.muted-series { opacity: 0.06; pointer-events: none; }
+.series-group.muted-series { opacity: 0.06; pointer-events: none; }
+.chart-area.muted-series { opacity: 0; pointer-events: none; }
+.series-group.focused-series .chart-series { stroke-width: 2.7; }
 .chart-series { fill: none; stroke: var(--s-col); stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 circle.chart-series { fill: var(--s-col); stroke: none; }
 .chart-area { stroke: none; pointer-events: none; }
@@ -6996,9 +7329,10 @@ circle.chart-series { fill: var(--s-col); stroke: none; }
   .surface:hover { border-color: var(--surface-border-hover); }
   .ticker-item:hover { background-color: var(--ticker-pill-hover); color: var(--ink); }
   .tab-btn:not([aria-selected="true"]):hover, .seg-mini-btn:not(.active):hover { color: var(--ink); }
-  .pulse-trigger:hover, .icon-btn:hover, .btn-subtle:hover, .copy-inline:not(.copied):hover, .filter-chip:not(.active):hover, .legend-pill:hover, .hero-legend-pill:not(.focused):hover, .sm-close:hover, .sm-reset-btn:hover, .step-btn:hover, .live-status:hover, .sky-zbtn:hover, .date-pick-btn:not(.active):not(:disabled):hover, .cal-nav-btn:hover, .cal-quick-btn:not(.active):not(:disabled):hover, .pulse-hist-row:hover {
+  .pulse-trigger:hover, .icon-btn:hover, .btn-subtle:hover, .copy-inline:not(.copied):hover, .filter-chip:not(.active):hover, .legend-pill:not(.active):hover, .hero-legend-pill:not(.focused):hover, .sm-close:hover, .sm-reset-btn:hover, .step-btn:hover, .live-status:hover, .sky-zbtn:hover, .date-pick-btn:not(.active):not(:disabled):hover, .cal-nav-btn:hover, .cal-quick-btn:not(.active):not(:disabled):hover, .pulse-hist-row:hover {
     background-color: var(--surface-active); color: var(--ink);
   }
+  .shadow-chart-pane:not([data-shadow-focus="ALL"]) .legend-pill:not(.active):hover { opacity: 1; }
   .cal-day:not(:disabled):not(.selected):hover { background-color: var(--surface-active); }
   .nav-search-btn:hover { color: var(--ink); }
   .nav-search-wrap:not(.expanded) .nav-search-shell:hover { background-color: var(--surface-active); }
@@ -7170,10 +7504,13 @@ circle.chart-series { fill: var(--s-col); stroke: none; }
   .hero-equity { font-size: clamp(32px, 9vw, 42px); }
   .hero-chart-box { min-height: 110px; margin: 14px 0 12px; }
   .kpi-strip { padding: 16px; }
+  .exec-head { padding: 10px 16px; }
+  .exec-grid { padding: 14px 16px; }
   .strip-val { font-size: clamp(18px, 4.8vw, 22px); overflow-wrap: anywhere; }
   .hkpi-val { font-size: 18.5px; }
-  .hero-kpis, .kpi-strip.cols-4, .kpi-strip.cols-3, .ablation-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
-  .hkpi + .hkpi, .strip-item + .strip-item, .ablation-col + .ablation-col { border-left: 0; padding-left: 0; }
+  .hero-kpis, .kpi-strip.cols-4, .kpi-strip.cols-3, .ablation-strip, .exec-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
+  .hkpi + .hkpi, .strip-item + .strip-item, .ablation-col + .ablation-col, .exec-metric + .exec-metric { border-left: 0; padding-left: 0; }
+  .exec-metric { padding-right: 0; }
   .command-rail { grid-template-columns: 1fr; }
   .strat-list { grid-template-columns: 1fr; max-height: 240px; overflow-y: auto; }
   .holdings-pane { height: auto; max-height: 540px; }
@@ -7316,7 +7653,7 @@ circle.chart-series { fill: var(--s-col); stroke: none; }
   transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
 }
 .glossary-open-btn:hover, .glossary-open-btn:focus-visible { color: var(--ink); box-shadow: inset 0 0 0 1px var(--surface-border-hover); }
-.glossary-nav-btn { width: auto; padding-inline: 10px; gap: 6px; }
+.glossary-nav-btn { width: auto; padding-inline: 10px; gap: 6px; white-space: nowrap; }
 .glossary-popover {
   position: fixed; z-index: 145; width: min(340px, calc(100vw - 24px));
   max-height: calc(100vh - 24px); overflow-y: auto; box-sizing: border-box;
@@ -7342,29 +7679,48 @@ circle.chart-series { fill: var(--s-col); stroke: none; }
 }
 :root[data-theme="light"] .glossary-modal-backdrop { background: rgba(15, 23, 42, 0.36); }
 .glossary-modal {
-  width: min(920px, 100%); max-height: min(88vh, 800px); overflow-y: auto; -webkit-overflow-scrolling: touch;
-  overscroll-behavior: contain; border-radius: 22px; padding: 24px 28px; display: flex; flex-direction: column; gap: 18px;
+  width: min(920px, 100%); max-height: min(88vh, 800px); max-height: min(88dvh, 800px); overflow: hidden;
+  border-radius: 22px; padding: 0; display: flex; flex-direction: column;
   background: #11151E; color: var(--ink); border: 1px solid var(--surface-border-hover); box-shadow: var(--elevation-pop);
 }
 :root[data-theme="light"] .glossary-modal { background: #FFFFFF; }
-.gm-body { display: flex; flex-direction: column; gap: 20px; }
+.glossary-modal .rm-head { flex: 0 0 auto; padding: 22px 28px 14px; }
+.glossary-modal .rm-head > div { min-width: 0; }
+.glossary-modal .rm-head h2 { overflow-wrap: anywhere; }
+.gm-body {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain; display: flex; flex-direction: column; gap: 20px; padding: 18px 28px 24px;
+  scrollbar-width: thin; scrollbar-color: var(--surface-border-hover) transparent;
+}
+.gm-body::-webkit-scrollbar { display: block; width: 8px; height: 8px; }
+.gm-body::-webkit-scrollbar-thumb { background: var(--surface-border-hover); border-radius: 9999px; }
+.gm-body::-webkit-scrollbar-track { background: transparent; }
+.gm-body:focus:not(:focus-visible) { outline: none; }
 .gm-section { display: flex; flex-direction: column; gap: 10px; }
 .gm-sec-title { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); letter-spacing: 0.01em; padding-bottom: 6px; border-bottom: 1px solid var(--hairline); }
-.gm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.gm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 12px; align-items: start; }
 .gm-card {
   background: var(--surface-2); border: 1px solid var(--hairline); border-radius: 14px;
-  padding: 13px 15px; display: flex; flex-direction: column; gap: 8px;
+  padding: 13px 15px; display: flex; flex-direction: column; gap: 8px; min-width: 0;
 }
-.gm-card-title { font-size: 13px; font-weight: 600; color: var(--ink); }
-.gm-dl { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.gm-card-title { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.gm-dl { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .gm-dl dt { font-size: 10.5px; font-weight: 600; color: var(--text-muted); }
-.gm-dl dd { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text); }
+.gm-dl dd { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
+.gm-foot {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px;
+  padding: 10px 28px 14px; border-top: 1px solid var(--hairline-soft); font-size: 11px; color: var(--text-muted);
+}
 .funnel-owner .soft-tag { white-space: nowrap; }
 .funnel-bindings-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 18px; border-top: 1px solid var(--hairline-soft); border-bottom: 1px solid var(--hairline-soft); }
 .funnel-bindings-list { display: flex; flex-wrap: wrap; gap: 8px; }
 @media (max-width: 720px) {
   .glossary-modal-backdrop { padding: 12px; }
-  .glossary-modal { width: 100%; max-width: calc(100vw - 24px); max-height: 85dvh; padding: 16px; border-radius: 20px; }
+  .glossary-modal { width: 100%; max-width: calc(100vw - 24px); max-height: 85vh; max-height: 85dvh; border-radius: 20px; }
+  .glossary-modal .rm-head { padding: 16px 16px 12px; }
+  .gm-body { padding: 14px 16px 18px; gap: 16px; }
+  .gm-grid { grid-template-columns: 1fr; }
+  .gm-foot { padding: 10px 16px 12px; }
 }
 @media (min-width: 1360px) {
   .page-main { max-width: 1580px; padding-inline: clamp(56px, 5vw, 92px); } /* CHANGED */
@@ -9492,10 +9848,52 @@ _DASHBOARD_JS = """
   }
   filterDate("today", dateBtns[0]);
 
-  // Shadow Multi-Strategy Chart Metric Toggle, Legend Isolation & Sorted Floating Crosshair Tooltip
+  // Shadow Multi-Strategy Chart Metric Toggle, Hero-Style Click-to-Solo & Sorted Floating Crosshair Tooltip
   const shadowMetricBtns = [...document.querySelectorAll("[data-chart]")];
   const shadowMetricSeg = shadowMetricBtns[0] && shadowMetricBtns[0].closest(".seg-mini");
   const shadowPanes = [...document.querySelectorAll("[data-metric]")];
+  const clearShadowInspect = new WeakMap();
+  function applyShadowPaneFocus(pane, seriesKey) {
+    const svg = pane.querySelector("svg");
+    const legendBtns = [...pane.querySelectorAll(".legend-pill[data-series]")];
+    if (!svg || !legendBtns.length) return;
+    const isAll = !seriesKey || seriesKey === "ALL" || !legendBtns.some(b => b.dataset.series === seriesKey);
+    const effKey = isAll ? "ALL" : seriesKey;
+    clearShadowInspect.get(pane)?.();
+    pane.dataset.shadowFocus = effKey;
+    legendBtns.forEach(b => {
+      const on = b.dataset.series === effKey;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    const curvesLayer = svg.querySelector(".curves-layer");
+    svg.querySelectorAll("[data-series-group]").forEach(grp => {
+      const k = grp.dataset.seriesGroup;
+      const focused = !isAll && k === effKey;
+      const muted = !isAll && k !== effKey;
+      grp.classList.toggle("muted-series", muted);
+      grp.classList.toggle("focused-series", focused);
+      if (focused && curvesLayer) curvesLayer.appendChild(grp);
+    });
+    const grad = svg.querySelector("linearGradient");
+    const activeBtn = legendBtns.find(b => b.dataset.series === effKey);
+    if (grad) grad.setAttribute("class", isAll ? "series-c1" : (activeBtn?.dataset.seriesCls || "series-c1"));
+    svg.querySelectorAll("[data-series-area]").forEach(area => {
+      const k = area.dataset.seriesArea;
+      const showArea = isAll ? area.classList.contains("series-c1") : k === effKey;
+      area.classList.toggle("muted-series", !showArea);
+    });
+  }
+  function setShadowFocus(seriesKey) {
+    const target = seriesKey || "ALL";
+    shadowPanes.forEach(pane => {
+      if (pane.dataset.lazyChart) {
+        pane.dataset.shadowFocus = target;
+        return;
+      }
+      applyShadowPaneFocus(pane, target);
+    });
+  }
   function buildShadowPaneSvg(pane) {
     const metric = pane.dataset.metric;
     const panel = pane.closest(".chart-panel");
@@ -9512,20 +9910,30 @@ _DASHBOARD_JS = """
     const lo0 = Math.min(...vals), hi0 = Math.max(...vals);
     const pad = Math.max(metric === "return" ? 0.25 : 500, (hi0 - lo0) * 0.1), vMin = lo0 - pad, span = (hi0 - lo0) + 2 * pad;
     const padL = 64, padT = 18, plotW = 1196, plotH = 278, baseY = padT + plotH, denom = dates.length - 1;
-    let legendHtml = "", areasHtml = "", curvesHtml = "";
+    const rawFocus = pane.dataset.shadowFocus || "ALL";
+    const focusKey = rawFocus !== "ALL" && active.some(s => s.k === rawFocus) ? rawFocus : "ALL";
+    const isAllFocus = focusKey === "ALL";
+    const focusCls = isAllFocus ? "series-c1" : ((active.find(s => s.k === focusKey) || active[0]).cls || "series-c1");
+    pane.dataset.shadowFocus = focusKey;
+    let legendHtml = '<button type="button" class="legend-pill legend-pill-all' + (isAllFocus ? " active" : "") + '" data-series="ALL" data-series-cls="series-all" aria-pressed="' + isAllFocus + '"><i class="legend-swatch series-all"></i><span>全部</span></button>';
+    let areasHtml = "", curvesHtml = "";
     active.forEach(s => {
+      const pillActive = !isAllFocus && s.k === focusKey;
+      const muted = !isAllFocus && s.k !== focusKey;
+      const grpCls = "series-group" + (muted ? " muted-series" : "") + (pillActive ? " focused-series" : "");
       const lastV = chartPtVal(s.pts[s.pts.length - 1], metric);
       const lastTxt = metric === "return" ? formatSignedPct(lastV) : currency.format(lastV); // CHANGED
-      legendHtml += '<button type="button" class="legend-pill active" data-series="' + escH(s.k) + '" data-series-cls="' + s.cls + '" aria-pressed="true"><i class="legend-swatch ' + s.cls + '"></i><span>' + escH(s.lbl) + '</span><strong class="legend-val num">' + escH(lastTxt) + '</strong></button>';
+      legendHtml += '<button type="button" class="legend-pill' + (pillActive ? " active" : "") + '" data-series="' + escH(s.k) + '" data-series-cls="' + s.cls + '" aria-pressed="' + pillActive + '"><i class="legend-swatch ' + s.cls + '"></i><span>' + escH(s.lbl) + '</span><strong class="legend-val num">' + escH(lastTxt) + '</strong></button>';
       const coords = s.pts.map(p => [padL + plotW * (denom > 0 ? dIdx.get(p.trade_date) / denom : 0.5), padT + plotH * (1 - (chartPtVal(p, metric) - vMin) / span)]);
       if (coords.length === 1) {
-        curvesHtml += '<g class="series-group" data-series-group="' + escH(s.k) + '"><circle class="chart-series ' + s.cls + '" cx="' + coords[0][0].toFixed(2) + '" cy="' + coords[0][1].toFixed(2) + '" r="3.4"/></g>';
+        curvesHtml += '<g class="' + grpCls + '" data-series-group="' + escH(s.k) + '"><circle class="chart-series ' + s.cls + '" cx="' + coords[0][0].toFixed(2) + '" cy="' + coords[0][1].toFixed(2) + '" r="3.4"/></g>';
         return;
       }
       const ld = monotoneBezierPath(coords), lx = coords[coords.length - 1][0], ly = coords[coords.length - 1][1];
-      if (s.cls === "series-c1") areasHtml += '<path d="' + ld + ' L' + lx.toFixed(2) + ',' + baseY.toFixed(2) + ' L' + coords[0][0].toFixed(2) + ',' + baseY.toFixed(2) + ' Z" class="chart-area ' + s.cls + '" data-series-area="' + escH(s.k) + '" fill="url(#shadow-grad-' + escH(metric) + ')"/>';
+      const showArea = isAllFocus ? s.cls === "series-c1" : s.k === focusKey;
+      areasHtml += '<path d="' + ld + ' L' + lx.toFixed(2) + ',' + baseY.toFixed(2) + ' L' + coords[0][0].toFixed(2) + ',' + baseY.toFixed(2) + ' Z" class="chart-area ' + s.cls + (showArea ? "" : " muted-series") + '" data-series-area="' + escH(s.k) + '" fill="url(#shadow-grad-' + escH(metric) + ')"/>';
       const drawCls = s.cls === "series-inc" || s.cls === "series-c1" ? " draw-curve" : "";
-      curvesHtml += '<g class="series-group" data-series-group="' + escH(s.k) + '"><path class="chart-series ' + s.cls + drawCls + '" d="' + ld + '"/><circle class="chart-end ' + s.cls + '" cx="' + lx.toFixed(2) + '" cy="' + ly.toFixed(2) + '" r="3.4"/></g>';
+      curvesHtml += '<g class="' + grpCls + '" data-series-group="' + escH(s.k) + '"><path class="chart-series ' + s.cls + drawCls + '" d="' + ld + '"/><circle class="chart-end ' + s.cls + '" cx="' + lx.toFixed(2) + '" cy="' + ly.toFixed(2) + '" r="3.4"/></g>';
     });
     let axes = "";
     for (let i = 0; i < 5; i++) {
@@ -9540,19 +9948,23 @@ _DASHBOARD_JS = """
       const x = padL + plotW * (denom > 0 ? idx / denom : 0.5);
       axes += '<text x="' + x.toFixed(2) + '" y="324" text-anchor="middle" class="chart-axis date-tick mono">' + escH(dates[idx]) + '</text>';
     });
-    pane.innerHTML = '<div class="chart-legend" role="group" aria-label="点击切换显示策略曲线">' + legendHtml + '</div><div class="svg-chart-wrap"><svg viewBox="0 0 1280 338" class="svg-chart" aria-label="各策略表现，使用方向键查看每日数据" role="img" tabindex="0"><defs><linearGradient id="shadow-grad-' + escH(metric) + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" class="shadow-grad-s1"/><stop offset="48%" class="shadow-grad-s2"/><stop offset="100%" class="shadow-grad-s3"/></linearGradient></defs><g class="areas-layer">' + areasHtml + '</g>' + axes + '<g class="curves-layer">' + curvesHtml + '</g><path class="chart-crosshair" hidden/></svg><div class="chart-tooltip" hidden></div></div>';
+    pane.innerHTML = '<div class="chart-legend" role="group" aria-label="点击聚焦单策略对比曲线或切换全部">' + legendHtml + '</div><div class="svg-chart-wrap"><svg viewBox="0 0 1280 338" class="svg-chart" aria-label="各策略表现，使用方向键查看每日数据" role="img" tabindex="0"><defs><linearGradient id="shadow-grad-' + escH(metric) + '" class="' + focusCls + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" class="shadow-grad-s1"/><stop offset="48%" class="shadow-grad-s2"/><stop offset="100%" class="shadow-grad-s3"/></linearGradient></defs><g class="areas-layer">' + areasHtml + '</g>' + axes + '<g class="curves-layer">' + curvesHtml + '</g><path class="chart-crosshair" hidden/></svg><div class="chart-tooltip" hidden></div></div>';
     return true;
   }
   function ensureShadowPaneHydrated(pane) {
     if (!pane || !pane.dataset.lazyChart) return;
     delete pane.dataset.lazyChart;
-    if (buildShadowPaneSvg(pane)) wireShadowPane(pane);
+    if (buildShadowPaneSvg(pane)) {
+      wireShadowPane(pane);
+      applyShadowPaneFocus(pane, pane.dataset.shadowFocus || "ALL");
+    }
   }
   shadowMetricBtns.forEach(btn => btn.addEventListener("click", () => {
     setPressed(shadowMetricBtns, btn);
     syncSegPill(shadowMetricSeg, false);
     shadowPanes.forEach(p => {
       const match = p.dataset.metric === btn.dataset.chart;
+      if (!match && !p.hidden) clearShadowInspect.get(p)?.();
       p.hidden = !match;
       if (match) {
         ensureShadowPaneHydrated(p);
@@ -9570,35 +9982,26 @@ _DASHBOARD_JS = """
     const tip = pane.querySelector(".chart-tooltip");
     const line = svg.querySelector(".chart-crosshair");
     const legendBtns = [...pane.querySelectorAll(".legend-pill[data-series]")];
-    const hiddenKeys = new Set();
 
     legendBtns.forEach(btn => btn.addEventListener("click", () => {
       const key = btn.dataset.series;
-      if (hiddenKeys.has(key)) hiddenKeys.delete(key);
-      else if (hiddenKeys.size < legendBtns.length - 1) hiddenKeys.add(key);
-      else hiddenKeys.clear();
-      legendBtns.forEach(b => {
-        const active = !hiddenKeys.has(b.dataset.series);
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-pressed", String(active));
-        const escKey = CSS.escape(b.dataset.series);
-        const grp = svg.querySelector('[data-series-group="' + escKey + '"]');
-        if (grp) grp.classList.toggle("muted-series", !active);
-        const area = svg.querySelector('[data-series-area="' + escKey + '"]');
-        if (area) area.classList.toggle("muted-series", !active);
-      });
+      const cur = pane.dataset.shadowFocus || "ALL";
+      if (key === "ALL") { setShadowFocus("ALL"); return; }
+      setShadowFocus(cur === key ? "ALL" : key);
     }));
 
-    const series = legendBtns.map(btn => ({
-      key: btn.dataset.series,
-      cls: btn.dataset.seriesCls,
-      name: btn.querySelector("span").textContent,
-      points: new Map(
-        (navSeries[btn.dataset.series] || [])
-          .filter(pt => metric === "return" || pt[metric] != null)
-          .map(pt => [pt.trade_date, pt])
-      ),
-    }));
+    const series = legendBtns
+      .filter(btn => btn.dataset.series && btn.dataset.series !== "ALL")
+      .map(btn => ({
+        key: btn.dataset.series,
+        cls: btn.dataset.seriesCls,
+        name: btn.querySelector("span").textContent,
+        points: new Map(
+          (navSeries[btn.dataset.series] || [])
+            .filter(pt => metric === "return" || pt[metric] != null)
+            .map(pt => [pt.trade_date, pt])
+        ),
+      }));
     const dates = [...new Set(series.flatMap(s => [...s.points.keys()]))].sort();
     let idx = 0, curX = 64, targetX = 64, tipX = 18, tipY = 14, targetTipX = 18, targetTipY = 14, raf = 0;
 
@@ -9615,37 +10018,49 @@ _DASHBOARD_JS = """
       else { place(targetX, targetTipX, targetTipY); raf = 0; }
     }
     function inspect(candidate) {
+      if (!dates.length) return;
       idx = Math.max(0, Math.min(dates.length - 1, candidate));
       targetX = 64 + 1196 * (dates.length === 1 ? 0.5 : idx / (dates.length - 1));
       const wasHidden = line.hasAttribute("hidden");
       line.removeAttribute("hidden");
       const day = dates[idx];
+      const focusKey = pane.dataset.shadowFocus || "ALL";
       tip.textContent = "";
       const head = document.createElement("div");
       head.className = "tip-date mono";
       head.textContent = day;
       tip.append(head);
       const ranked = series
-        .filter(s => !hiddenKeys.has(s.key) && s.points.has(day))
+        .filter(s => (focusKey === "ALL" || s.key === focusKey) && s.points.has(day))
         .map(s => {
           const pt = s.points.get(day);
           const raw = metric === "return" ? 100 * (pt.cum_return ?? ((pt.nav ?? 1) - 1)) : Number(pt[metric]);
           return { ...s, raw, txt: metric === "return" ? (raw >= 0 ? "+" : "") + raw.toFixed(2) + "%" : currency.format(raw) };
         })
         .sort((a, b) => b.raw - a.raw);
-      ranked.forEach(item => {
-        const row = document.createElement("div");
-        row.className = "tip-row num";
+      if (!ranked.length) {
+        const emptyRow = document.createElement("div");
+        emptyRow.className = "tip-row";
         const nm = document.createElement("span");
         nm.className = "tip-name";
-        const dot = document.createElement("i");
-        dot.className = "tip-dot " + item.cls;
-        nm.append(dot, document.createTextNode(item.name));
-        const val = document.createElement("strong");
-        val.textContent = item.txt;
-        row.append(nm, val);
-        tip.append(row);
-      });
+        nm.textContent = "当日无该策略净值";
+        emptyRow.append(nm);
+        tip.append(emptyRow);
+      } else {
+        ranked.forEach(item => {
+          const row = document.createElement("div");
+          row.className = "tip-row num";
+          const nm = document.createElement("span");
+          nm.className = "tip-name";
+          const dot = document.createElement("i");
+          dot.className = "tip-dot " + item.cls;
+          nm.append(dot, document.createTextNode(item.name));
+          const val = document.createElement("strong");
+          val.textContent = item.txt;
+          row.append(nm, val);
+          tip.append(row);
+        });
+      }
       tip.hidden = false;
       [targetTipX, targetTipY] = computeTipPos(wrap, tip, targetX, 1280, 72, 338);
       if (reduced || wasHidden) {
@@ -9660,6 +10075,7 @@ _DASHBOARD_JS = """
       if (raf) { cancelAnimationFrame(raf); raf = 0; }
       line.setAttribute("hidden", ""); tip.classList.remove("visible"); tip.hidden = true;
     }
+    clearShadowInspect.set(pane, clear);
     svg.addEventListener("pointermove", e => {
       const pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse());
       inspect(Math.round((pt.x - 64) / 1196 * (dates.length - 1)));
@@ -9673,7 +10089,7 @@ _DASHBOARD_JS = """
       inspect(tip.hidden ? idx : idx + (e.key === "ArrowRight" ? 1 : -1));
     });
   }
-  shadowPanes.forEach(pane => { if (!pane.dataset.lazyChart) wireShadowPane(pane); });
+  shadowPanes.forEach(pane => { if (!pane.dataset.lazyChart) { wireShadowPane(pane); applyShadowPaneFocus(pane, pane.dataset.shadowFocus || "ALL"); } });
 
   // 52-Week 60fps HiDPI Canvas 2D <-> 3D Architectural Skyline Engine (All Faces Clickable)
   const skyCard = document.querySelector("#skyline-card");
@@ -11362,7 +11778,7 @@ _DASHBOARD_JS = """
   const wkBody = document.querySelector("#pb-wk-body");
   const wkTitle = document.querySelector("#pb-wk-title");
   const wkRead = document.querySelector("#pb-wk-read"); // CHANGED
-  wkRead?.addEventListener("click", () => openReviewByIdx(wkRead.dataset.reviewIdx)); // CHANGED
+  wkRead?.addEventListener("click", () => openReviewByIdx(wkRead.dataset.reviewRef)); // CHANGED
   const wkReviews = reviewsData.filter(r => String(r.report_type || "").toLowerCase() === "weekend");
   const wkDates = [...new Set(wkReviews.map(r => r.trade_date || String(r.date || "").slice(0, 10)).filter(Boolean))].sort().reverse();
   bindDateSwitcher("weekend", wkDates, dt => {
@@ -11580,9 +11996,9 @@ _DASHBOARD_JS = """
     closeGlossaryPopover();
     gmTrigger = trig || document.activeElement;
     gmBack.hidden = false;
-    const box = gmBack.querySelector(".glossary-modal");
-    if (box) box.scrollTop = 0;
-    gmClose?.focus();
+    const box = gmBack.querySelector(".gm-body");
+    if (box) { box.scrollTop = 0; box.focus?.({ preventScroll: true }); }
+    else gmClose?.focus();
   }
 
   function closeGlossaryModal() {
@@ -11682,6 +12098,8 @@ def _render_glossary_popover() -> str:
 
 def _render_glossary_modal() -> str:
     sections_html: List[str] = []
+    total_cards = 0
+    rendered_sections = 0
     for sec_id, sec_title, keys in GLOSSARY_SECTIONS:
         cards: List[str] = []
         for k in keys:
@@ -11697,6 +12115,10 @@ def _render_glossary_modal() -> str:
                 f'<div><dt>好坏标准</dt><dd>{_esc(item["standard"])}</dd></div>'
                 f'</dl></article>'
             )
+        if not cards:
+            continue
+        total_cards += len(cards)
+        rendered_sections += 1
         sections_html.append(
             f'<section class="gm-section" data-glossary-section="{_esc(sec_id)}">'
             f'<h3 class="gm-sec-title">{_esc(sec_title)}</h3>'
@@ -11712,7 +12134,9 @@ def _render_glossary_modal() -> str:
         '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">'
         '<path d="M3 3l8 8M11 3l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'
         '</button></div>'
-        f'<div class="gm-body">{"".join(sections_html)}</div>'
+        f'<div class="gm-body" id="gm-body" tabindex="0" aria-label="指标说明全文，共 {total_cards} 项">{"".join(sections_html)}</div>'
+        f'<div class="gm-foot"><span class="gm-count">共 {total_cards} 项指标 · {rendered_sections} 个章节</span>'
+        '<span class="gm-foot-hint">滚动查看全部说明</span></div>'
         '</div></div>'
     )
 
@@ -11927,7 +12351,38 @@ def _compact_reviews_for_client(reviews_raw: Sequence[Any], labels: Mapping[str,
             "body": body,  # CHANGED
             "body_html": _render_markdown(body or "暂无正文内容。"),  # CHANGED
         })
-    return out
+    return _cap_reviews_for_static(out)
+
+
+def _cap_reviews_for_static(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Bound review payload weight: cap each body, then trim oldest once over the total budget."""
+    for it in items:
+        body = str(it.get("body") or "")
+        if len(body) > STATIC_MAX_REVIEW_CHARS:
+            it["body"] = body[:STATIC_MAX_REVIEW_CHARS] + "\n\n…（已截断，全文见归档）"
+            it["body_html"] = _render_markdown(it["body"])
+    total = sum(len(str(it.get("body") or "")) + len(str(it.get("body_html") or "")) for it in items)
+    if total <= STATIC_MAX_REVIEW_TOTAL_CHARS:
+        return items
+    order = sorted(
+        range(len(items)),
+        key=lambda i: (str(items[i].get("trade_date") or items[i].get("date") or ""), i),
+        reverse=True,
+    )
+    keep: set = set()
+    used = 0
+    for i in order:
+        size = len(str(items[i].get("body") or "")) + len(str(items[i].get("body_html") or ""))
+        if len(keep) >= STATIC_MAX_REVIEWS or (keep and used + size > STATIC_MAX_REVIEW_TOTAL_CHARS):
+            break
+        keep.add(i)
+        used += size
+    latest_weekend = next(
+        (i for i in order if str(items[i].get("report_type") or "").lower() == "weekend"), None
+    )
+    if latest_weekend is not None:
+        keep.add(latest_weekend)
+    return [it for i, it in enumerate(items) if i in keep]
 
 
 def _pack_nav_for_client(nav_raw: Mapping[str, Any]) -> tuple[List[str], Dict[str, Any]]:
@@ -11975,12 +12430,28 @@ def _compact_research_state(state: DashboardState, res: Mapping[str, Any], label
         "review_dates": review_dates,
         "news_dates": news_dates,
         "news_by_date": {d: [_compact_news_item(it) for it in news_by_date[d]] for d in news_dates},
-        "macro_dates": macro_dates,
-        "macro_by_date": {d: [_compact_macro_item(it) for it in macro_by_date[d]] for d in macro_dates},
+        "macro_dates": macro_dates[:STATIC_MAX_MACRO_DATES],
+        "macro_by_date": {
+            d: [_compact_macro_item(it) for it in macro_by_date[d][:STATIC_MAX_MACRO_ITEMS]]
+            for d in macro_dates[:STATIC_MAX_MACRO_DATES]
+        },
         "pulse_dates": pulse_dates,
         "pulse_by_date": {d: _compact_pulse_item(d, pulse_by_date[d]) for d in pulse_dates},
         "playbooks": _compact_playbooks_payload(state, labels),  # CHANGED
     }
+
+
+def _cap_market_pulse_for_static(mp: Mapping[str, Any]) -> Dict[str, Any]:
+    """Cap ``market_pulse.ohlcv`` (symbols x bars) in the standalone client payload."""
+    out = dict(_as_map(mp))
+    ohlcv = out.get("ohlcv")
+    if isinstance(ohlcv, Mapping):
+        capped: Dict[str, Any] = {}
+        for key in list(ohlcv.keys())[:STATIC_MAX_OHLCV_SYMBOLS]:
+            bars = ohlcv[key]
+            capped[key] = list(bars)[-STATIC_MAX_OHLCV_BARS:] if isinstance(bars, (list, tuple)) else bars
+        out["ohlcv"] = capped
+    return out
 
 
 def _compact_shadow_summary(sh: Mapping[str, Any], nav_dates: List[str], nav_compact: Dict[str, Any]) -> Dict[str, Any]:
@@ -12000,8 +12471,12 @@ def _compact_client_tables(
 ) -> Dict[str, Any]:
     max_abs_j = max([abs(float(t.get("j_pi", 0.0))) for t in trials] + [1e-4])
     return {
-        "blotter": _pack_table([_pack_order_row(o, labels, lookup) for o in _as_seq(sh.get("recent_orders"))]),
-        "closed": _pack_table([_pack_closed_row(c, labels) for c in _as_seq(sh.get("closed_trades"))]),
+        "blotter": _pack_table([
+            _pack_order_row(o, labels, lookup) for o in _as_seq(sh.get("recent_orders"))[:STATIC_MAX_BLOTTER_ROWS]
+        ]),
+        "closed": _pack_table([
+            _pack_closed_row(c, labels) for c in _as_seq(sh.get("closed_trades"))[:STATIC_MAX_CLOSED_ROWS]
+        ]),
         "trial": _pack_table([_pack_trial_row(t, max_abs_j) for t in trials]),
     }
 
@@ -12018,7 +12493,7 @@ def _compact_client_state(state: DashboardState) -> Dict[str, Any]:
         "trade_date": state.trade_date,
         "bot_labels": labels,  # CHANGED
         "trading_calendar": _as_map(state.lake_stats).get("trading_calendar") or {},
-        "market_pulse": state.market_pulse,
+        "market_pulse": _cap_market_pulse_for_static(state.market_pulse),
         "preview_0845": {
             "sell_only_holdings": list(_as_seq(prev.get("sell_only_holdings"))),
             "overnight_events": list(_as_seq(prev.get("overnight_events"))),
@@ -12159,6 +12634,7 @@ def build_dashboard_html(state: DashboardState, *, revision: Optional[str] = Non
         f'{_render_ticker_strip(state)}\n'
         f'{_render_nav_bar(state)}\n'
         f'<main class="page-main">\n'
+        f'{_render_exec_daily_card(state)}\n'
         f'{_render_action_view(state, research["reviews"], event_dates, events_by_date)}\n'  # CHANGED
         f'{_render_holdings_view(state, events_by_date)}\n'  # CHANGED
         f'{_render_shadow_view(state)}\n'
@@ -12291,11 +12767,25 @@ class _ThreadingHTTPServerV6(ThreadingHTTPServer):
     """ThreadingHTTPServer bound to AF_INET6 for IPv6 loopback addresses such as ::1."""
 
     address_family = socket.AF_INET6
+    allow_reuse_address = False
+
+
+def _harden_bind_socket(server: ThreadingHTTPServer) -> None:
+    """Refuse silently hijacking a port already bound by another process on Windows."""
+    server.allow_reuse_address = False
+    if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        try:
+            server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        except OSError:
+            pass
 
 
 def _create_dashboard_server(bind_host: str, port: int, cfg: DashboardConfig) -> ThreadingHTTPServer:
     cls = _ThreadingHTTPServerV6 if ":" in bind_host else ThreadingHTTPServer
-    return cls((bind_host, int(port)), make_dashboard_handler(cfg))
+    cls.allow_reuse_address = False
+    server = cls((bind_host, int(port)), make_dashboard_handler(cfg))
+    _harden_bind_socket(server)
+    return server
 
 
 def serve_dashboard(

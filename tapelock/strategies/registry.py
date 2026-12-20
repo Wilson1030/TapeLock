@@ -176,6 +176,9 @@ class StrategyRegistry:
                         params_json = excluded.params_json,
                         tracks_json = excluded.tracks_json,
                         source = excluded.source,
+                        status = CASE
+                            WHEN strategy_registry.source_sha256 <> excluded.source_sha256 THEN 'CANDIDATE'
+                            ELSE strategy_registry.status END,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -196,6 +199,34 @@ class StrategyRegistry:
                     (spec.strategy_id,),
                 ).fetchone()
         return _row_to_strategy_dict(row)
+
+    @staticmethod
+    def _assert_l3_passed_sha_tx(conn: Any, strategy_id: str, pinned_sha: str) -> None:
+        """Refuse to pin an arm whose current source sha never passed the L3 judge.
+
+        Synthetic/manual bindings with no recorded L3 sha stay allowed; once any L3 pass has
+        recorded a source sha, the pinned source must match it.
+        """
+        rows = conn.execute(
+            "SELECT metrics_json FROM strategy_evaluations "
+            "WHERE strategy_id = ? AND stage IN ('judge_l3', 'L3_JUDGE') AND passed = 1 "
+            "ORDER BY eval_id DESC LIMIT 20",
+            (strategy_id,),
+        ).fetchall()
+        passed_shas = set()
+        for row in rows:
+            try:
+                metrics = json.loads(str(row["metrics_json"] or "{}"))
+            except Exception:
+                metrics = {}
+            sha = str((metrics or {}).get("source_sha256") or "").strip()
+            if sha:
+                passed_shas.add(sha)
+        if passed_shas and pinned_sha not in passed_shas:
+            raise ValueError(
+                f"Refusing to pin {strategy_id!r}: source_sha256 {pinned_sha[:12]!r} does not match "
+                f"any L3-passed evaluation {sorted(s[:12] for s in passed_shas)}"
+            )
 
     def record_verdict(
         self,
@@ -230,8 +261,8 @@ class StrategyRegistry:
                 cur_status = str(existing["status"])
                 new_status = cur_status
                 if not passed:
-                    new_status = "REJECTED"
-                elif cur_status == "CANDIDATE":
+                    new_status = "REJECTED" if cur_status not in ("ACTIVE", "PASSED") else cur_status
+                elif cur_status in ("CANDIDATE", "REJECTED"):
                     new_status = "PASSED"
 
                 conn.execute(
@@ -275,6 +306,7 @@ class StrategyRegistry:
 
                 pinned_sha = str(existing["source_sha256"] or "")
                 frozen_src = str(existing["source_code"] or "")
+                self._assert_l3_passed_sha_tx(conn, strategy_id, pinned_sha)
                 conn.execute(
                     """
                     INSERT INTO strategy_arm_bindings (

@@ -64,6 +64,22 @@ def score(panel):
     return clip(where(abs(ev_risk) > 0.5, 0.0, sig), 0.0, 2.0)
 """.strip()
 
+_SNIPER_LOW_VOL_QUALITY_B_SRC = """
+def score(panel):
+    amp = nan_to_num(panel["amp_20d"])
+    dvol = nan_to_num(panel["downside_vol_20d"])
+    cpos = nan_to_num(panel["close_pos_20d"])
+    roe = nan_to_num(panel["pit_roe"])
+    ret20 = nan_to_num(panel["ret_20d"])
+    vol20 = maximum(nan_to_num(panel["vol_20d"]), 0.01)
+    calm = 0.35 * cs_rank(-amp) + 0.30 * cs_rank(-dvol)
+    quality = 0.20 * cs_rank(roe) + 0.15 * cs_rank(cpos)
+    trend = 0.10 * cs_rank(ret20 / vol20)
+    raw = calm + quality + trend
+    gated = where((dvol < 0.045) * (amp < 0.12) * (cpos > 0.20), raw, 0.0)
+    return clip(gated, 0.0, 2.0)
+""".strip()
+
 
 def _build_seed_spec(
     strategy_id: str,
@@ -71,6 +87,8 @@ def _build_seed_spec(
     description: str,
     source_code: str,
     params: Dict[str, object],
+    *,
+    tracks: tuple[str, ...] = ("A", "B"),
 ) -> StrategySpec:
     signal_fn, _ = compile_sanitized_policy(source_code)
     return StrategySpec(
@@ -80,7 +98,7 @@ def _build_seed_spec(
         source_code=source_code,
         signal_fn=signal_fn,
         params=params,
-        tracks=("A", "B"),
+        tracks=tracks,
     )
 
 
@@ -112,6 +130,14 @@ SEED_STRATEGIES: Dict[str, StrategySpec] = {
         description="Combines PIT L1 corporate event signals with volatility-adjusted momentum, degrading gracefully when events are absent.",
         source_code=_FUNDAMENTAL_EVENT_COMPOSITE_SRC,
         params={"base_weight": 0.7, "event_weight": 0.3, "risk_warning_veto": 0.5},
+    ),
+    "sniper_low_vol_quality_b": _build_seed_spec(
+        strategy_id="sniper_low_vol_quality_b",
+        name="Track B Low-Volatility Quality Sniper",
+        description="Low-frequency Track B sniper: prefers calm amplitude, low downside volatility, high PIT ROE, and constructive close position while respecting the 5 RMB minimum fee via selective entries.",
+        source_code=_SNIPER_LOW_VOL_QUALITY_B_SRC,
+        params={"max_downside_vol": 0.045, "max_amp_20d": 0.12, "min_close_pos": 0.20},
+        tracks=("B",),
     ),
 }
 

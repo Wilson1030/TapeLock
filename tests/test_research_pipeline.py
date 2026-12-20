@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import duckdb
 import numpy as np
@@ -147,7 +147,7 @@ def test_load_pit_panel_duckdb_and_parquet_pit_guards(tmp_path: Path) -> None:
 
 def test_run_backtest_valid_ast(tmp_path: Path) -> None:
     lake_dir = tmp_path / "lake"
-    dates, _ = _make_synthetic_lake(lake_dir, n_days=120)
+    dates, _ = _make_synthetic_lake(lake_dir, n_days=360)
     shadow_db, out_dir = tmp_path / "shadow.db", tmp_path / "reports"
     good_spec = _make_spec("mom_rank_test", "def policy(panel):\n    return cs_rank(panel['ret_5d'])\n")
     res = run_backtest(
@@ -188,7 +188,9 @@ def test_run_judge_lockbox_and_challenger_registration(tmp_path: Path) -> None:
         cohort_id="cohort_test_1", dsr_threshold=0.0, pbo_threshold=1.0,
     )
     assert verdict["strategy_id"] == "ev_alpha"
-    assert "passive_null:cap100_slip15" in verdict["pairwise_lcb"]
+    assert verdict["gate_mode"] == "e_process_single_benchmark_v1"
+    assert "vs_benchmark" in verdict["pairwise_mean"]
+    assert verdict["e_process"]["alpha"] == pytest.approx(0.01)
     assert verdict["cohort_id"] == "cohort_test_1"
 
     verdict_dup = run_judge(
@@ -202,7 +204,7 @@ def test_run_judge_lockbox_and_challenger_registration(tmp_path: Path) -> None:
 
 def test_run_evolve_ranks_candidates_and_runs_judge(tmp_path: Path) -> None:
     lake_dir = tmp_path / "lake"
-    dates, _ = _make_synthetic_lake(lake_dir, n_days=100)
+    dates, _ = _make_synthetic_lake(lake_dir, n_days=420)
     shadow_db = tmp_path / "shadow.db"
     specs = [
         _make_spec("cand_1", "def policy(panel):\n    return cs_rank(panel['ret_5d'])\n"),
@@ -210,9 +212,10 @@ def test_run_evolve_ranks_candidates_and_runs_judge(tmp_path: Path) -> None:
         _make_spec("cand_bad", "def policy(panel):\n    return 'sh.600030'\n"),
     ]
     summary = run_evolve(
-        lake_dir, shadow_db, dates[0], dates[59],
-        max_symbols=4, judge_top_k=1, lockbox_start=dates[60], lockbox_end=dates[99],
+        lake_dir, shadow_db, dates[0], dates[359],
+        max_symbols=4, judge_top_k=1, lockbox_start=dates[360], lockbox_end=dates[419],
         dsr_threshold=0.0, pbo_threshold=1.0, strategies_loader=lambda: specs,
+        ledger_db=tmp_path / "evolve_ledger.db",
     )
     assert summary["total_count"] == 3
     assert summary["passed_count"] == 2
@@ -232,7 +235,7 @@ def _install_fake_strategy_modules(monkeypatch: pytest.MonkeyPatch) -> None:
     reg_mod.StrategyRegistry = _FakeRegistry  # type: ignore[attr-defined]
     pn_mod = ModuleType("tapelock.strategies.passive_null")
 
-    def _fake_pn(*, trade_date: str, track: str, portfolio: Any, market_bars: pd.DataFrame) -> List[ShadowOrderSpec]:
+    def _fake_pn(*, trade_date: str, track: str, portfolio: Any, market_bars: pd.DataFrame, last_rebalance_date: Optional[str] = None) -> List[ShadowOrderSpec]:  # W7A
         return [ShadowOrderSpec(symbol="sh.600030", side="BUY", qty=100, reason="PASSIVE_NULL")] if track == "A" else []
 
     pn_mod.generate_passive_null_orders = _fake_pn  # type: ignore[attr-defined]
@@ -286,7 +289,7 @@ def test_direct_run_judge_short_history_records_zero_trials_and_allows_subsequen
     from tapelock.research import run_auto_funnel
 
     lake_dir = tmp_path / "lake"
-    dates, _ = _make_synthetic_lake(lake_dir, n_days=120)
+    dates, _ = _make_synthetic_lake(lake_dir, n_days=420)
     shadow_db, ledger_db = tmp_path / "shadow.db", tmp_path / "ledger.db"
     spec = _make_spec("short_direct_cand", "def policy(panel):\n    return cs_rank(nan_to_num(panel['ret_5d']))\n")
 

@@ -15,7 +15,7 @@ import pytest
 import requests
 
 import tapelock.lake as lake_mod
-from tapelock.lake import BAOSTOCK_RELOGIN_INTERVAL, CNINFO_CIRCUIT_BREAKER_THRESHOLD, LakeManager
+from tapelock.lake import BAOSTOCK_RELOGIN_INTERVAL, LakeManager
 from tapelock.rules import ST_TEN_PCT_EFFECTIVE_DATE
 from tapelock.universe import compute_main_board_regime_series
 
@@ -112,7 +112,10 @@ def test_cninfo_403_circuit_breaker_trips_quickly_and_commits_baostock(tmp_path:
     mgr, queried_codes = _setup_cninfo_403_case(tmp_path, monkeypatch, codes)
 
     stats = mgr.daily_update(end_date="2026-12-11", cninfo_workers=1)
-    assert len(set(queried_codes)) == CNINFO_CIRCUIT_BREAKER_THRESHOLD
+    # Wave 4: daily CNINFO ingest is market-wide (empty `stock` param, one page per exchange),
+    # so the breaker trips on consecutive throttled pages instead of 3 per-symbol queries.
+    assert set(queried_codes) == {""}
+    assert len(queried_codes) <= 24
     assert stats.failed_tasks == []
     assert stats.cninfo_status == "degraded"
     assert "circuit breaker" in " ".join(stats.cninfo_warnings).lower()

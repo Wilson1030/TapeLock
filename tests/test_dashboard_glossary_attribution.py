@@ -59,6 +59,16 @@ def _assert_entry_valid(key: str) -> None:
     assert all(isinstance(entry[f], str) and entry[f].strip() for f in ("what", "purpose", "standard"))
 
 
+def _assert_glossary_thresholds() -> None:
+    assert "0.50" in GLOSSARY["PBO"]["standard"]
+    assert "0.20" not in GLOSSARY["PBO"]["standard"]
+    assert "0.25" not in GLOSSARY["PBO"]["standard"]
+    assert "0.01" in GLOSSARY["一次性盲测锁箱"]["standard"]
+    assert "cap100_slip15" in GLOSSARY["一次性盲测锁箱"]["standard"]
+    assert "α-spending" not in GLOSSARY["一次性盲测锁箱"]["standard"]
+    assert "vs_benchmark" in GLOSSARY["e-process"]["what"]
+
+
 def test_glossary_structure_and_required_keys() -> None:
     required = (
         "DSR", "PBO", "J(π)", "AST / 因果 / 置换", "Purged Walk-Forward CV",
@@ -71,8 +81,7 @@ def test_glossary_structure_and_required_keys() -> None:
     assert [t for _, t, _ in GLOSSARY_SECTIONS] == ["L1/L2 沙盒门禁", "L3 盲测锁箱与风控", "实盘收益与交易物理"]
     covered = {k for _, _, keys in GLOSSARY_SECTIONS for k in keys}
     assert set(GLOSSARY.keys()).issubset(covered)
-    assert "0.20" in GLOSSARY["PBO"]["standard"]
-    assert "0.25" not in GLOSSARY["PBO"]["standard"]
+    _assert_glossary_thresholds()
 
 
 def _assert_glossary_html_tokens(html_out: str) -> None:
@@ -93,6 +102,270 @@ def _assert_glossary_html_tokens(html_out: str) -> None:
     assert '<script>alert("xss")</script>' not in html_out
     assert "尚未采集" not in html_out
     assert html_out.index("Track A") < html_out.index("Track B")
+
+
+def _minimal_dashboard_html(tmp_path: Path) -> str:
+    shadow_db, ledger_db = tmp_path / "shadow.db", tmp_path / "ledger.db"
+    ShadowLedger(shadow_db).init_arena(challenger_ids=("challenger",))
+    TrialLedger(ledger_db)
+    StrategyRegistry(shadow_db).register_candidate(_make_spec("glossary_s", "Glossary Alpha"), source="seed")
+    state = load_dashboard_state(
+        shadow_db=shadow_db, ledger_db=ledger_db, trade_date=datetime.now(BJT).strftime("%Y-%m-%d")
+    )
+    return build_dashboard_html(state)
+
+
+def _glossary_modal_markup(html_doc: str) -> str:
+    start = html_doc.index('id="glossary-modal-backdrop"')
+    end = html_doc.index('id="glossary-popover"')
+    return html_doc[start:end]
+
+
+def _assert_glossary_section_cards(modal: str, sec_id: str, sec_title: str, keys: tuple[str, ...]) -> None:
+    import html as html_lib
+
+    assert f'data-glossary-section="{html_lib.escape(sec_id, quote=True)}"' in modal
+    assert html_lib.escape(sec_title) in modal
+    for key in keys:
+        entry = GLOSSARY[key]
+        assert f'data-glossary-card="{html_lib.escape(key, quote=True)}"' in modal
+        assert html_lib.escape(entry["what"]) in modal
+        assert html_lib.escape(entry["purpose"]) in modal
+        assert html_lib.escape(entry["standard"]) in modal
+
+
+def _assert_glossary_scroll_css(html_out: str) -> None:
+    compact = _extract_client_state(html_out)["styles"]
+    for token in (
+        ".glossary-modal .rm-head { flex: 0 0 auto",
+        "min-height: 0; overflow-y: auto; overflow-x: hidden",
+        ".gm-foot {",
+        "scrollbar-width: thin",
+        ".gm-body::-webkit-scrollbar { display: block",
+        "minmax(min(260px, 100%), 1fr)",
+        ".gm-grid { grid-template-columns: 1fr; }",
+    ):
+        assert token in compact
+    gm_block = compact[compact.index(".gm-body {"):compact.index(".funnel-owner")]
+    for clipper in ("-webkit-line-clamp", "text-overflow: ellipsis", "white-space: nowrap"):
+        assert clipper not in gm_block
+
+
+def test_glossary_modal_renders_every_entry_and_scroll_layout(tmp_path: Path) -> None:
+    html_out = _minimal_dashboard_html(tmp_path)
+    modal = _glossary_modal_markup(html_out)
+    assert modal.count('class="gm-card"') == len(GLOSSARY)
+    assert modal.count('class="gm-section"') == len(GLOSSARY_SECTIONS)
+    for sec_id, sec_title, keys in GLOSSARY_SECTIONS:
+        _assert_glossary_section_cards(modal, sec_id, sec_title, keys)
+    assert f"共 {len(GLOSSARY)} 项指标" in modal
+    assert f"{len(GLOSSARY_SECTIONS)} 个章节" in modal
+    assert "滚动查看全部说明" in modal
+    assert 'id="gm-body" tabindex="0"' in modal
+    assert 'querySelector(".gm-body")' in html_out
+    _assert_glossary_scroll_css(html_out)
+
+
+_GLOSSARY_LAYOUT_PROBE = """() => {
+  const modal = document.querySelector('#glossary-modal');
+  const body = document.querySelector('#gm-body');
+  const head = modal.querySelector('.rm-head');
+  const foot = modal.querySelector('.gm-foot');
+  const cards = [...document.querySelectorAll('.gm-card')];
+  const mr = modal.getBoundingClientRect();
+  const hr = head.getBoundingClientRect();
+  const bs = getComputedStyle(body);
+  return {
+    cards: cards.length,
+    sections: document.querySelectorAll('.gm-section').length,
+    modalInViewport: mr.top >= -0.5 && mr.left >= -0.5 && mr.right <= innerWidth + 0.5 && mr.bottom <= innerHeight + 0.5,
+    headerInModal: hr.top >= mr.top - 0.5 && hr.bottom <= mr.bottom + 0.5,
+    bodyOverflowY: bs.overflowY,
+    bodyScrollbar: bs.scrollbarWidth,
+    bodyScrollWidth: body.scrollWidth,
+    bodyClientWidth: body.clientWidth,
+    gridScrollWidth: document.querySelector('.gm-grid').scrollWidth,
+    gridClientWidth: document.querySelector('.gm-grid').clientWidth,
+    modalScrollWidth: modal.scrollWidth,
+    modalClientWidth: modal.clientWidth,
+    docScrollWidth: document.documentElement.scrollWidth,
+    docClientWidth: document.documentElement.clientWidth,
+    clippedCards: cards.filter(c => c.scrollWidth > c.clientWidth + 1 || c.scrollHeight > c.clientHeight + 1).length,
+    clippedFields: cards.flatMap(c => [...c.querySelectorAll('dd')]).filter(d => d.scrollWidth > d.clientWidth + 1 || d.scrollHeight > d.clientHeight + 1).length,
+    footerVisible: foot.getBoundingClientRect().bottom <= mr.bottom + 0.5,
+  };
+}"""
+
+_GLOSSARY_SCROLL_BOTTOM_PROBE = """() => {
+  const body = document.querySelector('#gm-body');
+  const head = document.querySelector('#glossary-modal .rm-head');
+  body.scrollTop = body.scrollHeight;
+  const last = [...document.querySelectorAll('.gm-card')].pop();
+  const lr = last.getBoundingClientRect();
+  const br = body.getBoundingClientRect();
+  const hr = head.getBoundingClientRect();
+  const pad = parseFloat(getComputedStyle(body).paddingBottom);
+  return {
+    scrollTop: body.scrollTop,
+    lastCardReachable: lr.bottom <= br.bottom - pad + 1 && lr.top >= br.top - 1,
+    headerStillVisible: hr.top >= 0 && hr.bottom <= innerHeight && hr.height > 0,
+  };
+}"""
+
+
+def _assert_glossary_probe_ok(info: dict, viewport: dict[str, int]) -> None:
+    expected = {
+        "cards": len(GLOSSARY),
+        "sections": len(GLOSSARY_SECTIONS),
+        "modalInViewport": True,
+        "headerInModal": True,
+        "footerVisible": True,
+        "bodyOverflowY": "auto",
+        "clippedCards": 0,
+        "clippedFields": 0,
+    }
+    assert {k: info[k] for k in expected} == expected, (viewport, info)
+    assert info["bodyScrollbar"] != "none", info
+    for prefix in ("body", "grid", "modal", "doc"):
+        assert info[f"{prefix}ScrollWidth"] <= info[f"{prefix}ClientWidth"] + 1, (prefix, info)
+
+
+def _assert_glossary_viewport_layout(browser, file_uri: str, viewport: dict[str, int]) -> None:
+    page = browser.new_page(viewport=viewport, reduced_motion="reduce")
+    page.set_default_timeout(8000)
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(file_uri)
+    page.wait_for_timeout(600)
+    page.click("#nav-glossary-btn")
+    page.wait_for_timeout(250)
+    _assert_glossary_probe_ok(page.evaluate(_GLOSSARY_LAYOUT_PROBE), viewport)
+    bottom = page.evaluate(_GLOSSARY_SCROLL_BOTTOM_PROBE)
+    assert bottom["scrollTop"] > 0, bottom
+    assert bottom["lastCardReachable"], bottom
+    assert bottom["headerStillVisible"], bottom
+    page.evaluate("document.querySelector('#gm-close').click()")
+    page.evaluate("document.querySelector('#nav-glossary-btn').click()")
+    page.wait_for_timeout(150)
+    assert page.evaluate("document.querySelector('#gm-body').scrollTop") == 0
+    page.keyboard.press("PageDown")
+    page.wait_for_timeout(200)
+    assert page.evaluate("document.querySelector('#gm-body').scrollTop") > 0
+    assert errors == []
+    page.close()
+
+
+def test_glossary_modal_layout_without_clipping_in_headless_browser(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    output = tmp_path / "dashboard.html"
+    output.write_text(_minimal_dashboard_html(tmp_path), encoding="utf-8")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome")
+        for viewport in (
+            {"width": 1440, "height": 900},
+            {"width": 1024, "height": 640},
+            {"width": 390, "height": 844},
+            {"width": 280, "height": 640},
+        ):
+            _assert_glossary_viewport_layout(browser, output.as_uri(), viewport)
+        browser.close()
+
+
+_NAV_GLOSSARY_VIEWPORTS = (
+    {"width": 1440, "height": 900},
+    {"width": 1280, "height": 800},
+    {"width": 1024, "height": 768},
+    {"width": 900, "height": 700},
+    {"width": 768, "height": 700},
+    {"width": 390, "height": 844},
+)
+
+_NAV_GLOSSARY_LABEL_PROBE = """() => {
+  const btn = document.querySelector('#nav-glossary-btn');
+  const label = btn.querySelector('.theme-text');
+  const nav = document.querySelector('.nav-inner');
+  const ls = getComputedStyle(label);
+  const br = btn.getBoundingClientRect();
+  const nr = nav.getBoundingClientRect();
+  const lr = label.getBoundingClientRect();
+  const icon = btn.querySelector('svg').getBoundingClientRect();
+  const lineH = parseFloat(ls.lineHeight) || parseFloat(ls.fontSize) * 1.2;
+  const others = [...document.querySelectorAll('.nav-actions > *')]
+    .filter(el => el !== btn).map(el => el.getBoundingClientRect());
+  const gaps = others.map(o => Math.max(o.left - br.right, br.left - o.right));
+  return {
+    btnInsideNav: br.left >= nr.left - 0.5 && br.right <= nr.right + 0.5 && br.top >= nr.top - 0.5 && br.bottom <= nr.bottom + 0.5,
+    btnInViewport: br.left >= -0.5 && br.right <= innerWidth + 0.5,
+    btnClipped: btn.scrollWidth > btn.clientWidth + 1 || btn.scrollHeight > btn.clientHeight + 1,
+    labelVisible: ls.display !== 'none' && lr.width > 0,
+    labelClipped: label.scrollWidth > label.clientWidth + 1 || label.scrollHeight > label.clientHeight + 1,
+    labelLines: lr.height > 0 ? Math.round(lr.height / lineH) : 0,
+    labelTextWidth: label.scrollWidth,
+    iconWidth: Math.round(icon.width),
+    iconHeight: Math.round(icon.height),
+    minSiblingGap: Math.round(Math.min(...gaps)),
+    docScrollWidth: document.documentElement.scrollWidth,
+    docClientWidth: document.documentElement.clientWidth,
+  };
+}"""
+
+
+def _assert_nav_glossary_css(html_out: str) -> None:
+    compact = _extract_client_state(html_out)["styles"]
+    assert ".theme-text {display: inline-block; max-width: 36px; opacity: 1; overflow: hidden; white-space: nowrap;" in compact
+    assert ".glossary-nav-btn .theme-text { max-width: 4.8em; text-overflow: clip; flex: none; }" in compact
+    assert ".glossary-nav-btn { width: auto; padding-inline: 10px; gap: 6px; white-space: nowrap; }" in compact
+    assert ".nav-inner.search-open .theme-text { max-width: 0; opacity: 0; }" in compact
+
+
+def _assert_nav_glossary_probe(info: dict, viewport: dict[str, int]) -> None:
+    label_shown = viewport["width"] > 680
+    checks = {
+        "btnInsideNav": (info["btnInsideNav"], True),
+        "btnInViewport": (info["btnInViewport"], True),
+        "docFits": (info["docScrollWidth"] <= info["docClientWidth"] + 1, True),
+        "btnClipped": (info["btnClipped"], False),
+        "labelClipped": (info["labelClipped"], False),
+        "iconVisible": (min(info["iconWidth"], info["iconHeight"]) >= 14, True),
+        "labelVisible": (info["labelVisible"], label_shown),
+        "labelLines": (info["labelLines"], 1 if label_shown else 0),
+        "labelWideEnough": (info["labelTextWidth"] >= 48, label_shown),
+        "siblingGap": (info["minSiblingGap"] >= 4, True),
+    }
+    mismatched = {name: pair for name, pair in checks.items() if pair[0] != pair[1]}
+    assert mismatched == {}, (viewport, info)
+
+
+def _assert_nav_glossary_viewport_layout(browser, file_uri: str, viewport: dict[str, int]) -> None:
+    page = browser.new_page(viewport=viewport, reduced_motion="reduce")
+    page.set_default_timeout(8000)
+    page.goto(file_uri)
+    page.wait_for_timeout(500)
+    _assert_nav_glossary_probe(page.evaluate(_NAV_GLOSSARY_LABEL_PROBE), viewport)
+    page.evaluate("document.querySelector('.nav-inner').classList.add('search-open')")
+    # Poll instead of a fixed sleep: the label collapse is a CSS transition that can take
+    # longer than 200 ms when the full suite is competing for CPU (flaky under load).
+    page.wait_for_function(
+        "document.querySelector('#nav-glossary-btn .theme-text').getBoundingClientRect().width === 0",
+        timeout=4000,
+    )
+    assert page.evaluate("document.querySelector('#nav-glossary-btn .theme-text').getBoundingClientRect().width") == 0
+    page.close()
+
+
+def test_nav_glossary_button_label_fully_visible_in_browser(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    html_out = _minimal_dashboard_html(tmp_path)
+    _assert_nav_glossary_css(html_out)
+    output = tmp_path / "dashboard.html"
+    output.write_text(html_out, encoding="utf-8")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome")
+        for viewport in _NAV_GLOSSARY_VIEWPORTS:
+            _assert_nav_glossary_viewport_layout(browser, output.as_uri(), viewport)
+        browser.close()
 
 
 def test_dashboard_html_glossary_triggers_modal_and_xss_safety(tmp_path: Path) -> None:

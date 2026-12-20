@@ -255,7 +255,103 @@ def test_publish_migrates_existing_main_checkout_to_gh_pages(tmp_path: Path) -> 
     assert remote_html == "<html>v2</html>"
 
 
-def test_run_daily_tick_ps1_single_publish_mutex_and_migrate_guard() -> None:
+def test_publish_single_branch_main_repo_creates_and_amends_gh_pages(tmp_path: Path) -> None:
+    import subprocess
+
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    repo = tmp_path / "gh_pages_repo"
+    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True)
+    subprocess.run(["git", "clone", "-q", str(remote), str(seed)], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.com"], check=True)
+    (seed / "README.md").write_text("seed\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "init main"], check=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main"], check=True)
+
+    # Match the production cache's single-branch main clone.
+    subprocess.run(["git", "clone", "-q", "--single-branch", "--branch", "main", str(remote), str(repo)], check=True)
+    fetch_cfg = subprocess.check_output(["git", "-C", str(repo), "config", "--get-all", "remote.origin.fetch"], text=True).strip()
+    assert fetch_cfg == "+refs/heads/main:refs/remotes/origin/main"
+
+    # 1st publish: remote gh-pages does not exist yet -> push -u origin gh-pages
+    html_v1 = tmp_path / "v1.html"
+    html_v1.write_text("<html>v1</html>", encoding="utf-8")
+    res1 = publish.publish_to_github_pages(
+        html_v1, repo_dir=repo, remote_url=remote.as_posix(), branch="gh-pages", min_interval_sec=0
+    )
+    assert res1["ok"] is True, res1  # CHANGED
+    assert subprocess.check_output(["git", "-C", str(remote), "show", "gh-pages:index.html"], text=True) == "<html>v1</html>"
+
+    # 2nd publish (amend): fetches +refs/heads/gh-pages:refs/remotes/origin/gh-pages and pushes with --force-with-lease
+    html_v2 = tmp_path / "v2.html"
+    html_v2.write_text("<html>v2</html>", encoding="utf-8")
+    res2 = publish.publish_to_github_pages(
+        html_v2, repo_dir=repo, remote_url=remote.as_posix(), branch="gh-pages", min_interval_sec=0
+    )
+    assert res2["ok"] is True, res2  # CHANGED
+    assert subprocess.check_output(["git", "-C", str(remote), "show", "gh-pages:index.html"], text=True) == "<html>v2</html>"
+
+    # Leave the cache's tracking ref stale by publishing from another checkout.  # CHANGED
+    assert publish.publish_to_github_pages(  # CHANGED
+        html_v1, repo_dir=tmp_path / "other_pages", remote_url=remote.as_posix(), branch="gh-pages", min_interval_sec=0
+    )["ok"] is True
+
+    # 3rd publish must refresh origin/gh-pages despite the existing tracking ref.  # CHANGED
+    html_v3 = tmp_path / "v3.html"
+    html_v3.write_text("<html>v3</html>", encoding="utf-8")
+    res3 = publish.publish_to_github_pages(
+        html_v3, repo_dir=repo, remote_url=remote.as_posix(), branch="gh-pages", min_interval_sec=0
+    )
+    assert res3["ok"] is True, res3  # CHANGED
+    assert subprocess.check_output(["git", "-C", str(remote), "show", "gh-pages:index.html"], text=True) == "<html>v3</html>"
+
+
+@pytest.mark.parametrize("diverged", [False, True], ids=["remote-only", "diverged-local"])  # CHANGED
+def test_publish_single_branch_main_repo_uses_existing_gh_pages(tmp_path: Path, diverged: bool) -> None:  # CHANGED
+    import subprocess
+
+    remote = tmp_path / "remote.git"
+    other = tmp_path / "other_publisher"
+    repo = tmp_path / "gh_pages_repo"
+    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True)
+    subprocess.run(["git", "clone", "-q", str(remote), str(other)], check=True)
+    subprocess.run(["git", "-C", str(other), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(other), "config", "user.email", "test@example.com"], check=True)
+    (other / "README.md").write_text("seed\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(other), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(other), "commit", "-q", "-m", "init main"], check=True)
+    subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
+
+    # Create remote gh-pages from another publisher
+    html_remote = tmp_path / "remote.html"
+    html_remote.write_text("<html>remote-v1</html>", encoding="utf-8")
+    assert publish.publish_to_github_pages(
+        html_remote, repo_dir=tmp_path / "seed_pages", remote_url=remote.as_posix(), branch="gh-pages", min_interval_sec=0
+    )["ok"] is True
+
+    # Both fixtures start without origin/gh-pages.  # CHANGED
+    subprocess.run(["git", "clone", "-q", "--single-branch", "--branch", "main", str(remote), str(repo)], check=True)
+    if diverged:  # CHANGED
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--orphan", "gh-pages"], check=True)
+        (repo / "index.html").write_text("<html>stale-local</html>", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "index.html"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "stale local"], check=True)
+
+    html_new = tmp_path / "new.html"
+    html_new.write_text("<html>2026-12-15</html>", encoding="utf-8")
+    res = publish.publish_to_github_pages(
+        html_new, repo_dir=repo, remote_url=remote.as_posix(), branch="gh-pages", min_interval_sec=0
+    )
+    assert res["ok"] is True, res  # CHANGED
+    assert subprocess.check_output(["git", "-C", str(remote), "show", "gh-pages:index.html"], text=True) == "<html>2026-12-15</html>"
+    assert subprocess.check_output(["git", "-C", str(remote), "show", "main:README.md"], text=True) == "seed\n"  # CHANGED
+
+
+def test_run_daily_tick_ps1_serializes_publish_and_defers_cache_migration() -> None:  # CHANGED
     ps1 = (REPO_ROOT / "scripts" / "run_daily_tick.ps1").read_text(encoding="utf-8")
 
     # tick and eod-promotion must NOT pass $publishArgs to schedule (avoids double-publish outside mutex)
@@ -265,9 +361,12 @@ def test_run_daily_tick_ps1_single_publish_mutex_and_migrate_guard() -> None:
     assert "$publishArgs" not in tick_block.group("body")
     assert "$publishArgs" not in eod_block.group("body")
 
-    # migrate must check Test-Path before invoking tapelock migrate
-    assert "Test-Path -LiteralPath $simDb" in tick_block.group("body")
-    assert "skipping migrate" in tick_block.group("body")
+    # Legacy migration was retired. The publisher handles switching the Pages cache branch.  # CHANGED
+    assert "'migrate'" not in tick_block.group("body")  # CHANGED
+    sync_block = ps1.split("function Sync-PagesRepo {", 1)[1].split("function Publish-Dashboard", 1)[0]  # CHANGED
+    assert re.search(r"\$branch -ne \$pagesBranch\) \{[^\n]*\n\s+return\b", sync_block)  # CHANGED
+    assert '"+refs/heads/${pagesBranch}:refs/remotes/origin/${pagesBranch}"' in sync_block  # CHANGED
+    assert sync_block.count("fetch origin $fetchRefspec") == 2  # CHANGED
 
     # Sync-PagesRepo only called inside Publish-Dashboard (which holds $publishMutex) or cctv-evening ($publishMutex)
     assert len(re.findall(r"Sync-PagesRepo", ps1)) == 3  # 1 def + Publish-Dashboard + cctv-evening

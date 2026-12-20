@@ -157,6 +157,22 @@ def _check_limit(order: OrderRequest, curr_price: Decimal, quote: QuoteBar) -> s
     return "WAIT"
 
 
+def _check_trailing_stop(order: OrderRequest, curr_price: Decimal, quote: QuoteBar) -> str:
+    """Wave 7B: trigger a SELL once price retraces >= trail_pct from the tracked peak.
+
+    The peak travels in `order.stop_price` (updated by the caller as highs are made) and
+    falls back to the quote high; T+1 and limit-down locks are enforced by the normal path.
+    """
+    trail = order.trail_pct
+    peak = order.stop_price if order.stop_price is not None else quote.high
+    if trail is None or peak is None or peak <= Decimal("0"):
+        return "WAIT"
+    if not (Decimal("0") < trail < Decimal("1")):
+        return "WAIT"
+    trigger_px = q2(peak * (Decimal("1") - trail))
+    return "TRIGGER" if curr_price <= trigger_px else "WAIT"
+
+
 _TRIGGER_HANDLERS = {
     "OPEN_RANGE": _check_open_range,
     "RANGE": lambda o, px, q: "TRIGGER" if _in_band(px, o.cond_low, o.cond_high) else "WAIT",
@@ -165,6 +181,7 @@ _TRIGGER_HANDLERS = {
     "LIMIT": _check_limit,
     "CLOSING_AUCTION": lambda o, px, q: "TRIGGER" if q.is_closing_auction else "WAIT",
     "MARKET": lambda o, px, q: "TRIGGER",
+    "TRAILING_STOP": _check_trailing_stop,
 }
 
 
@@ -226,12 +243,19 @@ def _validate_order_pre_quote(
 
 
 def _is_limit_locked(side: str, curr_price: Decimal, quote: QuoteBar, regime: LimitRegime) -> bool:
+    """Return True when the limit board physically blocks this side at the current tick.
+
+    `quote.close` is a *future* print for any intraday / OPEN_RANGE / continuous match, so it may
+    only be consulted once the quote itself is a closing-auction print; otherwise a locked close
+    would retroactively reject an order that traded freely earlier in the session.
+    """
+    close_px = quote.close if quote.is_closing_auction else None
     if side == "BUY" and regime.limit_up is not None:
         up = regime.limit_up
-        return any(px >= up for px in (curr_price, quote.low, quote.close) if px is not None)
+        return any(px >= up for px in (curr_price, quote.low, close_px) if px is not None)
     if side == "SELL" and regime.limit_down is not None:
         dn = regime.limit_down
-        return any(px <= dn for px in (curr_price, quote.high, quote.close) if px is not None)
+        return any(px <= dn for px in (curr_price, quote.high, close_px) if px is not None)
     return False
 
 
@@ -240,8 +264,13 @@ def _compute_buy_exec_price(
 ) -> Decimal:
     slipped = q2(curr_price * (Decimal("1") + slip))
     px = min(limit_up, slipped) if limit_up is not None else slipped
-    if ord_req.cond_high is not None:
-        px = min(px, ord_req.cond_high)
+    # Hard price ceiling from the order's own limit condition: a LIMIT buy may never fill above
+    # its cap even when only one of cond_low / cond_high was supplied.
+    ceiling = ord_req.cond_high
+    if ord_req.order_type == "LIMIT" and ceiling is None:
+        ceiling = ord_req.cond_low
+    if ceiling is not None:
+        px = min(px, ceiling)
     if ord_req.order_type in ("RANGE", "OPEN_RANGE") and ord_req.cond_low is not None:
         px = max(px, ord_req.cond_low)
         if ord_req.cond_high is not None:
@@ -254,8 +283,12 @@ def _compute_sell_exec_price(
 ) -> Decimal:
     slipped = q2(curr_price * (Decimal("1") - slip))
     px = max(limit_down, slipped) if limit_down is not None else slipped
-    if ord_req.cond_low is not None:
-        px = max(px, ord_req.cond_low)
+    # Hard price floor from the order's own limit condition (LIMIT sells never fill below it).
+    floor = ord_req.cond_low
+    if ord_req.order_type == "LIMIT" and floor is None:
+        floor = ord_req.cond_high
+    if floor is not None:
+        px = max(px, floor)
     if ord_req.order_type in ("RANGE", "OPEN_RANGE") and ord_req.cond_high is not None:
         px = min(px, ord_req.cond_high)
         if ord_req.cond_low is not None:
@@ -308,7 +341,7 @@ def _check_liquidity_and_account(
     if _exceeds_participation_cap(quote, amount, participation_cap):
         return _reject(ord_req, canon, slip, f"Liquidity participation cap exceeded: {amount}")
 
-    fee = calc_fee(amount, ord_req.side, include_transfer_fee=include_transfer_fee)
+    fee = calc_fee(amount, ord_req.side, include_transfer_fee=include_transfer_fee, trade_date=ord_req.trade_date)
     if ord_req.side == "BUY":
         total_cost = q2(amount + fee)
         if portfolio.cash_balance < total_cost:
@@ -391,6 +424,7 @@ def _apply_buy_fill(out: PortfolioState, decision: MatchDecision, sym: str, dt: 
             buy_date=dt,
             unlock_after_date=dt,
             pending_cash_div=Decimal("0.00"),
+            entry_fee=q2(decision.fee),
         )
     )
     prev_sellable = pos.sellable_qty
@@ -399,10 +433,12 @@ def _apply_buy_fill(out: PortfolioState, decision: MatchDecision, sym: str, dt: 
     return out
 
 
-def _consume_sell_lots_fifo(pos: PositionState, qty: int, dt: str) -> Tuple[Decimal, Decimal]:
+def _consume_sell_lots_fifo(pos: PositionState, qty: int, dt: str) -> Tuple[Decimal, Decimal, Decimal]:
+    """Consume sellable lots FIFO, returning (dividend tax, cost basis, allocated entry fees)."""
     rem = qty
     actual_div_tax = Decimal("0.00")
     consumed_cost = Decimal("0.00")
+    consumed_entry_fee = Decimal("0.00")
     for lot in pos.lots:
         if rem <= 0:
             break
@@ -410,6 +446,12 @@ def _consume_sell_lots_fifo(pos: PositionState, qty: int, dt: str) -> Tuple[Deci
             continue
         take = min(rem, lot.qty)
         consumed_cost += Decimal(take) * lot.cost_price
+        fee_alloc = (
+            lot.entry_fee if take == lot.qty
+            else q4(lot.entry_fee * Decimal(take) / Decimal(lot.qty)) if lot.entry_fee > Decimal("0") else Decimal("0.0000")
+        )
+        lot.entry_fee = q4(max(Decimal("0.0000"), lot.entry_fee - fee_alloc))
+        consumed_entry_fee = q4(consumed_entry_fee + fee_alloc)
         if lot.pending_cash_div > Decimal("0"):
             alloc = lot.pending_cash_div if take == lot.qty else q2(lot.pending_cash_div * Decimal(take) / Decimal(lot.qty))
             lot.pending_cash_div = q2(lot.pending_cash_div - alloc)
@@ -418,7 +460,7 @@ def _consume_sell_lots_fifo(pos: PositionState, qty: int, dt: str) -> Tuple[Deci
         rem -= take
     if rem != 0:
         raise ValueError(f"Lot sellable accounting mismatch on {pos.symbol}: leftover={rem}")
-    return actual_div_tax, consumed_cost
+    return actual_div_tax, consumed_cost, consumed_entry_fee
 
 
 def _apply_sell_fill(out: PortfolioState, decision: MatchDecision, sym: str, dt: str) -> PortfolioState:
@@ -427,9 +469,11 @@ def _apply_sell_fill(out: PortfolioState, decision: MatchDecision, sym: str, dt:
         raise ValueError(f"Cannot apply SELL fill for {sym}: sellable={pos.sellable_qty if pos else 0}, qty={decision.filled_qty}")
 
     pos = pos.copy()
-    actual_div_tax, consumed_cost = _consume_sell_lots_fifo(pos, decision.filled_qty, dt)
+    actual_div_tax, consumed_cost, consumed_entry_fee = _consume_sell_lots_fifo(pos, decision.filled_qty, dt)
     entry_avg_cost = q4(consumed_cost / Decimal(decision.filled_qty))
-    proceeds = max(Decimal("0.00"), q2(decision.amount - decision.fee - actual_div_tax))
+    # Net proceeds may be negative (fees/tax above notional): debit the account rather than
+    # silently clamping the credit at zero.
+    proceeds = q2(decision.amount - decision.fee - actual_div_tax)
     out.cash_balance = q2(out.cash_balance + proceeds)
     out.total_fees = q2(out.total_fees + decision.fee)
     out.total_dividend_tax = q2(out.total_dividend_tax + actual_div_tax)
@@ -447,7 +491,7 @@ def _apply_sell_fill(out: PortfolioState, decision: MatchDecision, sym: str, dt:
             gross_pnl=gross_pnl,
             fee=decision.fee,
             dividend_tax=actual_div_tax,
-            net_pnl=q2(gross_pnl - decision.fee - actual_div_tax),
+            net_pnl=q2(gross_pnl - decision.fee - actual_div_tax - consumed_entry_fee),
             trade_date=dt,
         )
     )
@@ -577,7 +621,7 @@ def compute_reserved_cash(
         est_px = _estimate_reserved_order_px(ord_req, quotes)
         if est_px is not None:
             amt = q2(est_px * Decimal(ord_req.qty))
-            reserved = q2(reserved + amt + calc_fee(amt, "BUY", include_transfer_fee=include_transfer_fee))
+            reserved = q2(reserved + amt + calc_fee(amt, "BUY", include_transfer_fee=include_transfer_fee, trade_date=dt))
     return reserved
 
 

@@ -69,6 +69,21 @@ WINDOW_BOTS: Dict[str, Tuple[str, ...]] = {
     "postclose_1515": ALL_BOT_IDS,
 }
 
+# Wave 4: the post-close bot window now runs at 15:45 (after the 15:31 EOD settlement).
+# ``postclose_1545`` is the canonical alias; ``postclose_1515`` stays supported for existing
+# schedules and historical bot_window_runs rows.
+CANONICAL_WINDOW_ALIASES: Dict[str, str] = {
+    "postclose_1545": "postclose_1515",
+    "postclose_1515": "postclose_1515",
+}
+POSTCLOSE_WINDOW_BJT = "15:45"
+
+
+def normalize_window_name(window_name: str) -> str:
+    """Map the 15:45 post-close window (and its legacy 15:15 alias) to a stored window key."""
+    name = str(window_name or "").strip()
+    return CANONICAL_WINDOW_ALIASES.get(name, name)
+
 _WINDOW_OBJECTIVES: Dict[str, str] = {
     "morning_0820": (
         "Pre-market planning (08:20 BJT): review your playbook, current portfolio/cash, "
@@ -83,7 +98,7 @@ _WINDOW_OBJECTIVES: Dict[str, str] = {
         "and available cash; execute or refine afternoon orders."
     ),
     "postclose_1515": (
-        "Post-close review (15:15 BJT): review today's fills, performance, and intel; "
+        "Post-close review (15:45 BJT): review today's fills, performance, and intel; "
         "update your playbook with lessons learned for the next trading day."
     ),
 }
@@ -141,16 +156,16 @@ def normalize_bot_id(raw: str) -> str:
     return canon
 
 
-def build_bot_prompt(
-    bot: BotSpec,
-    window_name: str,
-    trade_date: str,
-    shadow_db: Path,
-) -> str:
-    """Build the structured TapeLock MCP prompt for a trading or refiner bot."""
-    db_str = str(Path(shadow_db))
-    if bot.role == "refiner":
-        return (
+HEADLESS_SENDER_HANDLE = "term_tapelock_scheduler"
+_NO_REPLY_INSTRUCTION = (
+    f"5. Do NOT call `orca orchestration reply` (or reply to `{HEADLESS_SENDER_HANDLE}`): "
+    f"this window is triggered by the headless scheduler `{HEADLESS_SENDER_HANDLE}` with no reply mailbox. "
+    "Output your report directly in the current chat.\n"
+)
+
+
+def _refiner_prompt(bot: BotSpec, window_name: str, trade_date: str, db_str: str) -> str:
+    return (
             f"[TapeLock L5] Window={window_name} | TradeDate={trade_date} | Bot={bot.bot_id} ({bot.orca_name})\n"
             f"ShadowDB: {db_str}\n"
             "Role: Chief Empirical Experience Refiner (S1).\n"
@@ -159,11 +174,27 @@ def build_bot_prompt(
             "(never legacy ashare_sim SQLite).\n"
             "2. Call `mcp_get_postmortem_package` for today's fills/NAV/intel and `mcp_list_trials` "
             "to inspect active candidate trials.\n"
-            "3. When evaluating or auditing candidate formulas, run `mcp_audit_candidate_formula`, "
-            "`mcp_evaluate_candidate_strategy`, and `mcp_check_promotion_gate`.\n"
-            "4. Persist your structured daily/post-close synthesis via `mcp_save_postmortem_review`.\n"
+            "3. Inspect the arena-wide `rsi_scoreboard` (per-bot `rule_id` edge, `playbook_evolution`, "
+            "`anti_playbook_lessons`) inside `mcp_get_postmortem_package` to find the highest-edge "
+            "quantifiable clauses across all 10 bots.\n"
+            "4. Actively synthesize new candidate DSL strategies from high-edge `rule_id`s: supply BOTH "
+            "Track A diversified DSLs and Track B low-frequency sniper DSLs (low turnover, high "
+            "reward-to-risk, respecting the 5 RMB minimum commission and 100-share lots). Write a "
+            "`policy(panel)` formula, audit it with `mcp_audit_candidate_formula`, and register it with "
+            "`mcp_register_candidate_strategy` (inspect existing ones with `mcp_list_registered_strategies`).\n"
+            "5. Evaluate registered candidates via `mcp_evaluate_candidate_strategy` and "
+            "`mcp_check_promotion_gate`; every evaluation is recorded in the trial ledger.\n"
+            "6. Weekend Devil's Advocate loop: call `mcp_resolve_redteam_challenges` to settle last "
+            "week's challenges from realized `rule_id` PnL, then log this week's challenge on the "
+            "arena's top and bottom `rule_id` via `mcp_log_redteam_challenge` (with the challenged "
+            "bot's autonomous PATCH_PLAYBOOK vs HOLD_HYPOTHESIS choice and an explicit falsification "
+            "condition).\n"
+            "7. Persist your structured daily/post-close synthesis via `mcp_save_postmortem_review`.\n"
+            f"{_NO_REPLY_INSTRUCTION}"
         )
 
+
+def _trader_prompt(bot: BotSpec, window_name: str, trade_date: str, db_str: str) -> str:
     objective = _WINDOW_OBJECTIVES.get(window_name, f"Execute window {window_name}.")
     return (
         f"[TapeLock L5] Window={window_name} | TradeDate={trade_date} | "
@@ -178,10 +209,38 @@ def build_bot_prompt(
         f"and `get_intel_briefing(trade_date='{trade_date}')`.\n"
         "3. Fetch live A-share Main-Board quotes with `get_live_quotes` and inspect open orders "
         f"via `get_orders(bot_id='{bot.bot_id}')`.\n"
-        "4. Submit or cancel orders only via `submit_order` / `cancel_order` with explicit "
-        "reason and invalidation_rule; check `get_bot_performance` and update your playbook via "
-        "`save_playbook` when appropriate.\n"
+        "4. Inspect `get_bot_performance` (alias `get_performance`), including your own `rsi_scoreboard` "
+        "(per-`rule_id` closed-trade edge and `sample_ready` badge) and `playbook_evolution` "
+        "(realized return per playbook version vs passive_null), to learn faster and autonomously "
+        "evolve your own independent playbook.\n"
+        "5. Submit or cancel orders only via `submit_order` / `cancel_order` with explicit "
+        "reason and invalidation_rule, and tag every order with `rule_id` and `logic_type` so your "
+        "closed-trade attribution stays measurable. You have MAXIMUM trading autonomy: no artificial "
+        "drawdown caps, playbook length limits, or herding constraints beyond real A-share exchange "
+        "rules; think independently from your own evidence and never copy other bots.\n"
+        "6. Profit-maximizing toolkit: `find_main_board_stocks` maps policy/sector news to liquid "
+        "Main Board tickers; `scan_intraday_movers` spots volume-surge breakouts; `get_intel_briefing` "
+        "adds the 4-dim market regime compass, sector strength, limit-up ladder, LHB, margin balance, "
+        "09:26 auction snapshot and report-season minefield warnings; `get_portfolio.risk_xray` "
+        "shows hidden factor concentration; `get_performance` adds a read-only half-Kelly sizing "
+        "reference and exit capture (MFE) efficiency; `order_type='TRAILING_STOP'` with `trail_pct` "
+        "lets a SELL order trail your peak. All of these are optional/advisory and never restrict you.\n"
+        "7. Update your playbook via `save_playbook` when your own evidence warrants it.\n"
+        f"{_NO_REPLY_INSTRUCTION}"
     )
+
+
+def build_bot_prompt(
+    bot: BotSpec,
+    window_name: str,
+    trade_date: str,
+    shadow_db: Path,
+) -> str:
+    """Build the structured TapeLock MCP prompt for a trading or refiner bot."""
+    db_str = str(Path(shadow_db))
+    if bot.role == "refiner":
+        return _refiner_prompt(bot, window_name, trade_date, db_str)
+    return _trader_prompt(bot, window_name, trade_date, db_str)
 
 
 def _run_orca_json(
@@ -217,27 +276,17 @@ def _run_orca_json(
         return {"raw_stdout": stdout}
 
 
-def _pick_open_chat_id(chats: Sequence[Any], orca_name: str) -> str:
-    """Select the open Home Chat ID, or fall back to the newest open chat."""
-    open_chats = [c for c in chats if isinstance(c, dict) and c.get("id") and not c.get("closed")]
-    home_chat = next((c for c in open_chats if c.get("home")), None)
-    selected = home_chat or (open_chats[0] if open_chats else None)
-    if selected is None:
-        raise RuntimeError(f"No open chat found for {orca_name}")
-    return str(selected["id"])
-
-
-def _resolve_bot_chat_id(bot: BotSpec, *, timeout_seconds: float = 30.0) -> str:
-    """Resolve an open chat session ID for `bot` via `orca bot chats --bot <name> --json`."""
-    cmd = ["orca", "bot", "chats", "--bot", bot.orca_name, "--json"]
-    parsed = _run_orca_json(
-        cmd,
-        timeout_seconds=timeout_seconds,
-        context=f"orca bot chats failed for {bot.orca_name}",
-        strict_json=True,
-    )
-    chats = (parsed.get("result") or {}).get("chats") or []
-    return _pick_open_chat_id(chats, bot.orca_name)
+def _extract_chat_id(parsed: Mapping[str, Any]) -> Optional[str]:
+    """Extract a created chat/session ID from Orca's JSON response if present."""
+    result = parsed.get("result") if isinstance(parsed.get("result"), Mapping) else {}
+    chat_obj = result.get("chat") if isinstance(result.get("chat"), Mapping) else {}
+    for obj in (parsed, result, chat_obj):
+        for key in ("chatId", "chat_id", "sessionId", "session_id"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    val = chat_obj.get("id")
+    return val.strip() if isinstance(val, str) and val.strip() else None
 
 
 def _invoke_via_orchestration(
@@ -246,8 +295,10 @@ def _invoke_via_orchestration(
     trade_date: str,
     prompt: str,
     timeout_seconds: float,
+    *,
+    sender_handle: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Dispatch via `orca orchestration send` when inside a live Orca terminal."""
+    """Dispatch via `orca orchestration send --chat new` to open an isolated chat per window."""
     subject = f"[TapeLock {window_name}] {trade_date} {bot.bot_id}"
     cmd = [
         "orca",
@@ -257,41 +308,34 @@ def _invoke_via_orchestration(
         f"bot:{bot.orca_name}",
         "--type",
         "handoff",
+        "--chat",
+        "new",
         "--subject",
         subject,
         "--body-file",
         "-",
         "--json",
     ]
+    if sender_handle:
+        cmd.extend(["--from", sender_handle])
     parsed = _run_orca_json(
         cmd,
         timeout_seconds=timeout_seconds,
         context=f"orca orchestration send failed for {bot.orca_name}",
         input_text=prompt,
     )
-    return {"dispatched": True, "orca_name": bot.orca_name, "response": parsed}
-
-
-def _invoke_via_agent_send(
-    bot: BotSpec,
-    prompt: str,
-    timeout_seconds: float,
-) -> Dict[str, Any]:
-    """Dispatch headlessly via `orca bot chats` + `orca agent send`."""
-    chat_id = _resolve_bot_chat_id(bot, timeout_seconds=min(timeout_seconds, 30.0))
-    session_ref = chat_id if chat_id.startswith("orca_session_id:") else f"orca_session_id:{chat_id}"
-    cmd = ["orca", "agent", "send", session_ref, prompt, "--json"]
-    parsed = _run_orca_json(
-        cmd,
-        timeout_seconds=timeout_seconds,
-        context=f"orca agent send failed for {bot.orca_name} ({chat_id})",
-    )
-    return {
+    out: Dict[str, Any] = {
         "dispatched": True,
         "orca_name": bot.orca_name,
-        "chat_id": chat_id,
+        "chat_mode": "new",
         "response": parsed,
     }
+    if sender_handle:
+        out["sender_handle"] = sender_handle
+    chat_id = _extract_chat_id(parsed)
+    if chat_id:
+        out["chat_id"] = chat_id
+    return out
 
 
 def default_orca_invoker(
@@ -302,10 +346,17 @@ def default_orca_invoker(
     *,
     timeout_seconds: float = 120.0,
 ) -> Dict[str, Any]:
-    """Dispatch a window prompt to an Orca bot (live terminal or headless scheduler)."""
+    """Dispatch a window prompt to an Orca bot in a fresh isolated chat (live terminal or headless)."""
     if os.environ.get("ORCA_TERMINAL_HANDLE", "").strip():
         return _invoke_via_orchestration(bot, window_name, trade_date, prompt, timeout_seconds)
-    return _invoke_via_agent_send(bot, prompt, timeout_seconds)
+    return _invoke_via_orchestration(
+        bot,
+        window_name,
+        trade_date,
+        prompt,
+        timeout_seconds,
+        sender_handle=HEADLESS_SENDER_HANDLE,
+    )
 
 
 def _get_existing_status(
@@ -516,6 +567,7 @@ def run_bot_window(
     timeout_seconds: float = 120.0,
 ) -> Dict[str, Any]:
     """Run one TapeLock AI bot trading/refiner window idempotently with per-bot isolation."""
+    window_name = normalize_window_name(window_name)
     if window_name not in WINDOW_BOTS:
         raise ValueError(f"Unknown window_name {window_name!r}; expected one of {list(TRADING_WINDOWS)}")
 

@@ -271,7 +271,8 @@ def _make_drawdown_test_df() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def test_track_b_stays_100pct_cash_in_passive_null():
+def test_track_b_passive_null_invests_instead_of_forcing_100pct_cash():
+    """A-P0-2: Track B passive_null is a benchmark, so it must invest in its top-1 slot."""
     from tapelock.models import PortfolioState, QuoteBar
 
     alloc_b = TrackBAllocator()
@@ -284,22 +285,31 @@ def test_track_b_stays_100pct_cash_in_passive_null():
         p_b, {"sh.600030": 0.98}, quotes_b, "2026-05-06", 1,
         is_alpha_incumbent=False, is_passive_null=True, lcb_gross_h=0.05,
     )
-    assert ord_null is None
-    assert "100PCT_CASH" in reason_null
+    assert ord_null is not None and ord_null.qty == 100
+    assert reason_null == ""
 
-    ord_override, _, _ = alloc_b.build_buy_order(
+    # Benchmark entries skip the alpha entry hurdle but still respect the price cap / affordability.
+    ord_no_lcb, _, _ = alloc_b.build_buy_order(
         p_b, {"sh.600030": 0.98}, quotes_b, "2026-05-06", 1,
+        is_alpha_incumbent=True, is_passive_null=True, lcb_gross_h=None,
+    )
+    assert ord_no_lcb is not None and ord_no_lcb.qty == 100
+    expensive = {
+        "sh.600030": QuoteBar("sh.600030", "2026-05-06", Decimal("31.00"), Decimal("31.00"), Decimal("31.00"), close=Decimal("31.00"), in_universe=True)
+    }
+    ord_capped, _, _ = alloc_b.build_buy_order(
+        p_b, {"sh.600030": 0.98}, expensive, "2026-05-06", 1,
         is_alpha_incumbent=True, is_passive_null=True, lcb_gross_h=0.05,
     )
-    assert ord_override is None
+    assert ord_capped is None
 
     panel = build_anonymized_panel(_make_synthetic_daily_df(70))
     w_all = np.where(panel.buy_eligible, 0.98, 0.0)
     res_null = BacktestHarness(initial_cash=Decimal("3000.00")).run(
         panel, w_all, track_mode="B", is_alpha_incumbent=False, is_passive_null=True, lcb_gross_h=0.05
     )
-    assert len(res_null.decisions) == 0
-    assert np.all(res_null.nav_series == 3000.0)
+    assert len(res_null.decisions) > 0
+    assert not np.all(res_null.nav_series == 3000.0)
 
 
 def test_track_b_rejects_missing_or_nonfinite_lcb():

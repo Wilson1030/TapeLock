@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
+import json
 import logging
 from pathlib import Path
+import sqlite3
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import duckdb
@@ -18,10 +20,12 @@ import pandas as pd
 from tapelock.events import EventFeature, EventType, parse_cninfo_row  # CHANGED
 from tapelock.intel import IntelStore, build_daily_postmortem_summary, load_intel_snapshot
 from tapelock.judge import (
-    DEFAULT_DSR_THRESHOLD,
     DEFAULT_EMBARGO_DAYS,
     DEFAULT_LOCKBOX_DAYS,
-    DEFAULT_PBO_THRESHOLD,
+    LEGACY_DSR_THRESHOLD,
+    LEGACY_PBO_THRESHOLD,
+    L3_GATE_MODE_EPROCESS,
+    L3_STATUS_PASSED,
     CohortAlreadyConsumedError,
     DuplicateTrialError,
     JudgeVerdict,
@@ -29,8 +33,12 @@ from tapelock.judge import (
     TrialLedger,
     compute_candidate_id,
     evaluate_candidate,
+    legacy_verdict_passes_thresholds,
     purged_walk_forward_splits,
+    validate_eprocess_evidence,
 )
+DEFAULT_DSR_THRESHOLD = LEGACY_DSR_THRESHOLD
+DEFAULT_PBO_THRESHOLD = LEGACY_PBO_THRESHOLD
 from tapelock.lake import DEFAULT_LAKE_DIR
 from tapelock.rules import normalize_date_str, q2
 from tapelock.sandbox import (
@@ -42,6 +50,7 @@ from tapelock.sandbox import (
     build_anonymized_panel,
     check_asset_permutation_invariance,
     check_prefix_causality,
+    compile_sanitized_policy,
     default_capital_for_track,
     run_regime_stress_replays,
     slice_panel,
@@ -75,24 +84,6 @@ def audit_candidate_formula(
     }
 
 
-def _fallback_passive_null_weights(
-    panel: AnonymizedPanel,
-    *,
-    top_n: int = 20,
-    cash_buffer_rate: float = 0.02,
-) -> np.ndarray:
-    t_len, n_len, _ = panel.shape
-    weights = np.zeros((t_len, n_len), dtype=np.float64)
-    for t in range(t_len):
-        elig = np.where(panel.buy_eligible[t])[0]
-        if elig.size == 0:
-            continue
-        scores = np.nan_to_num(panel.median_amount_20d[t, elig], nan=0.0)
-        order = elig[np.argsort(-scores, kind="mergesort")[: max(1, int(top_n))]]
-        weights[t, order] = (1.0 - float(cash_buffer_rate)) / float(len(order))
-    return weights
-
-
 def _slice_panel(panel: AnonymizedPanel, start_idx: int, end_idx: int) -> AnonymizedPanel:
     return slice_panel(panel, start_idx, end_idx)
 
@@ -124,6 +115,21 @@ def _compute_wf_splits_summary(
     ]
 
 
+def _panel_corp_actions(lake_dir: Optional[Path], panel: AnonymizedPanel) -> Dict[str, List[Tuple[str, Any]]]:
+    """Load ex-date corporate actions covering the evaluated panel window (A-P0-4)."""
+    if lake_dir is None or not panel.trade_dates:
+        return {}
+    from tapelock.corp_actions_feed import apply_corp_actions_map_by_date, load_corp_actions_by_date
+
+    try:
+        by_date = load_corp_actions_by_date(
+            Path(lake_dir), start_date=panel.trade_dates[0], end_date=panel.trade_dates[-1]
+        )
+    except Exception:
+        return {}
+    return apply_corp_actions_map_by_date(by_date, panel.trade_dates)
+
+
 def _run_stress_eval_pair(
     runner: AnonymizedPanelRunner,
     bt: BacktestHarness,
@@ -136,15 +142,32 @@ def _run_stress_eval_pair(
     track_mode: str,
     execution_lag: int,
     seed: int,
+    lake_dir: Optional[Path] = None,
 ) -> Tuple[Dict[str, BacktestResult], Dict[str, BacktestResult]]:
-    weights, _ = runner.run_policy(source_code, panel, feature_mode=feature_mode, seed=seed)
-    null_weights = (
-        build_passive_null_weight_matrix(universe_df, panel.trade_dates, panel.codes)
-        if universe_df is not None
-        else _fallback_passive_null_weights(panel)
+    from tapelock.strategies.passive_null import (
+        PASSIVE_NULL_MAX_POSITIONS_A,
+        PASSIVE_NULL_REBALANCE_INTERVAL_DAYS,
     )
-    strat_grid = bt.run_stress_grid(panel, weights, scenarios=scenarios, track_mode=track_mode, execution_lag=execution_lag)
-    null_grid = bt.run_stress_grid(panel, null_weights, scenarios=scenarios, track_mode=track_mode, is_passive_null=True, execution_lag=execution_lag)
+
+    corp_actions = _panel_corp_actions(lake_dir, panel)
+    weights, _ = runner.run_policy(source_code, panel, feature_mode=feature_mode, seed=seed)
+    # Passive null shares the panel's own PIT eligibility and the live benchmark's top_n / rebalance shape.
+    null_weights = build_passive_null_weight_matrix(
+        universe_df if universe_df is not None else pd.DataFrame(),
+        panel.trade_dates, panel.codes,
+        top_n=PASSIVE_NULL_MAX_POSITIONS_A,
+        rebalance_every=PASSIVE_NULL_REBALANCE_INTERVAL_DAYS,
+        buy_eligible=panel.buy_eligible,
+        median_amount_20d=panel.median_amount_20d,
+    )
+    strat_grid = bt.run_stress_grid(
+        panel, weights, scenarios=scenarios, track_mode=track_mode, execution_lag=execution_lag,
+        corp_actions_by_date=corp_actions, auto_lcb_gross_h=True,
+    )
+    null_grid = bt.run_stress_grid(
+        panel, null_weights, scenarios=scenarios, track_mode=track_mode, is_passive_null=True,
+        execution_lag=execution_lag, corp_actions_by_date=corp_actions, auto_lcb_gross_h=True,
+    )
     return strat_grid, null_grid
 
 
@@ -177,11 +200,13 @@ def _run_blind_lockbox_step(
     dsr_threshold: float,
     lockbox_days: int,
     seed: int,
+    lake_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     def _eval_lb() -> JudgeVerdict:
         lb_s, lb_n = _run_stress_eval_pair(
             runner, bt, source_code, lb_panel, universe_df,
             feature_mode=feature_mode, scenarios=scenarios, track_mode=track_mode, execution_lag=execution_lag, seed=seed,
+            lake_dir=lake_dir,
         )
         lb_s_r = {k: v.daily_returns for k, v in lb_s.items()}
         lb_n_r = {k: v.daily_returns for k, v in lb_n.items()}
@@ -286,12 +311,13 @@ def _evaluate_in_sample_verdict(
     cash_rets = {k: np.zeros_like(v.daily_returns) for k, v in null_grid.items()}
     already_reg = ledger.is_registered(cand_id)
     violations = [msg for res in strat_grid.values() for msg in res.constraint_violations]
+    pbo_mat = _build_optional_pbo_matrix(peer_returns_matrix, strat_rets, null_rets, eval_t)
     verdict = evaluate_candidate(
         strat_rets, null_rets, cash_returns=cash_rets, candidate_id=cand_id,
         strategy_family=strategy_family, feature_mode=feature_mode,
         n_trials=ledger.n_trials + (0 if already_reg else 1), trial_sr_variance=ledger.get_trial_sr_variance(),
         dsr_threshold=dsr_threshold, pbo_threshold=pbo_threshold,
-        peer_returns_matrix=_build_optional_pbo_matrix(peer_returns_matrix, strat_rets, null_rets, eval_t),
+        peer_returns_matrix=pbo_mat, require_pbo=pbo_mat is not None,
         pbo_blocks=pbo_blocks, seed=seed,
         leakage_violations=list(leakage_violations),
         constraint_violations=violations,
@@ -345,11 +371,13 @@ def _score_and_register_candidate(
     lockbox_days: int,
     register_trial: bool,
     seed: int,
+    lake_dir: Optional[Path] = None,
 ) -> Tuple[Any, ...]:
     t_len = len(panel.trade_dates)
     strat_grid, null_grid = _run_stress_eval_pair(
         runner, bt, source_code, eval_panel, universe_df,
         feature_mode=feature_mode, scenarios=scenarios, track_mode=track_mode, execution_lag=execution_lag, seed=seed,
+        lake_dir=lake_dir,
     )
     leak_errs, regime_replays = _collect_dev_diagnostics(
         runner, eval_panel, source_code, feature_mode, track_mode, arena_capital, scenarios, seed,
@@ -366,6 +394,7 @@ def _score_and_register_candidate(
         _run_blind_lockbox_step(
             ledger, runner, bt, _slice_panel(panel, t_len - lockbox_days, t_len), source_code, strategy_family,
             feature_mode, cand_id, universe_df, scenarios, track_mode, execution_lag, dsr_threshold, lockbox_days, seed,
+            lake_dir=lake_dir,
         ) if burn_lockbox else None
     )
     wf_splits = _compute_wf_splits_summary(strat_rets, null_rets, len(eval_panel.trade_dates), train_min, test_block, embargo_days)
@@ -396,6 +425,7 @@ def evaluate_candidate_strategy(
     lockbox_days: int = DEFAULT_LOCKBOX_DAYS,
     register_trial: bool = True,
     seed: int = 42,
+    lake_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Evaluate candidate alpha through P2 AST sandbox, stress-grid BacktestHarness, and TrialLedger."""
     audit = audit_candidate_formula(source_code)
@@ -408,6 +438,7 @@ def evaluate_candidate_strategy(
         ledger, runner, bt, panel, eval_panel, source_code, strategy_family, feature_mode, params, universe_df,
         track_mode, arena_capital, execution_lag, scenarios, embargo_days, train_min, test_block,
         dsr_threshold, pbo_threshold, pbo_blocks, peer_returns_matrix, burn_lockbox, lockbox_days, register_trial, seed,
+        lake_dir=lake_dir,
     )
     return _build_eval_response(
         audit, cand_id, already_reg, ledger, strategy_family, feature_mode, verdict, wf_splits, first_res, lockbox_out,
@@ -445,12 +476,13 @@ def _evaluate_cohort_candidate(
     pbo_threshold: float,
     cand_alpha: float,
     seed: int,
+    lake_dir: Optional[Path] = None,
 ) -> JudgeVerdict:
     bt = BacktestHarness(initial_cash=default_capital_for_track(c["track"], arena_capital))
     lb_s, lb_n = _run_stress_eval_pair(
         runner, bt, c["source_code"], lb_panel, universe_df,
         feature_mode=c["feature_mode"], scenarios=scenarios, track_mode=c["track"],
-        execution_lag=execution_lag, seed=seed,
+        execution_lag=execution_lag, seed=seed, lake_dir=lake_dir,
     )
     lb_s_r = {k: v.daily_returns for k, v in lb_s.items()}
     lb_n_r = {k: v.daily_returns for k, v in lb_n.items()}
@@ -460,8 +492,9 @@ def _evaluate_cohort_candidate(
         lb_s_r, lb_n_r, cash_returns=lb_c_r, candidate_id=c["candidate_id"],
         strategy_family=c["strategy_family"], feature_mode=c["feature_mode"],
         n_trials=n_trials, trial_sr_variance=sr_var, dsr_threshold=dsr_threshold,
-        pbo_threshold=pbo_threshold, peer_returns_matrix=pbo_mat, alpha=cand_alpha,
-        seed=seed, constraint_violations=[m for r in lb_s.values() for m in r.constraint_violations],
+        pbo_threshold=pbo_threshold, peer_returns_matrix=pbo_mat, require_pbo=pbo_mat is not None,
+        alpha=cand_alpha, seed=seed,
+        constraint_violations=[m for r in lb_s.values() for m in r.constraint_violations],
     )
 
 
@@ -480,6 +513,7 @@ def evaluate_cohort_lockbox(
     dsr_threshold: float = DEFAULT_DSR_THRESHOLD,
     pbo_threshold: float = DEFAULT_PBO_THRESHOLD,
     seed: int = 42,
+    lake_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Seal up to 3 candidate-track specs and atomically consume an embargoed >=60d cohort tail once."""
     if len(panel.trade_dates) < int(embargo_days) + int(lockbox_days):
@@ -500,6 +534,7 @@ def evaluate_cohort_lockbox(
                 runner, lb_panel, c, universe_df=universe_df, arena_capital=arena_capital,
                 scenarios=scenarios, execution_lag=execution_lag, n_trials=n_tr, sr_var=sr_var,
                 dsr_threshold=dsr_threshold, pbo_threshold=pbo_threshold, cand_alpha=cand_alpha, seed=seed,
+                lake_dir=lake_dir,
             )
             for c in norm_cands
         }
@@ -574,6 +609,8 @@ def get_postmortem_package(
         ).fetchall()
     snap = load_intel_snapshot(shadow_db, trade_date=dt, limit=limit)
     daily_summary = build_daily_postmortem_summary(shadow_db, dt, persist=False)
+    anti_playbook = ledger.list_anti_playbook_entries(limit=max(1, int(limit)))
+    rsi_scoreboard = ledger.get_arena_rsi_scoreboard(limit=max(1, int(limit)))
     return {
         "ok": True,
         "trade_date": dt,
@@ -582,7 +619,159 @@ def get_postmortem_package(
         "postmortems": snap["postmortems"],
         "audit_reviews": snap["audit_reviews"],
         "daily_summary": daily_summary,
+        "anti_playbook": anti_playbook,
+        "rsi_scoreboard": rsi_scoreboard,
+        "market_regime": snap.get("market_regime") or {},
+        "sector_strength": snap.get("sector_strength") or {},
+        "redteam_challenges": list_redteam_challenges(shadow_db, limit=max(1, int(limit)))["challenges"],
     }
+
+
+def _now_iso_bjt() -> str:
+    return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+
+
+def _week_key(dt: Optional[str] = None) -> str:
+    txt = normalize_date_str(dt)[:10] if dt else _today_bjt()
+    iso = date.fromisoformat(txt).isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
+def _text_or_empty(raw: Any) -> str:
+    return "" if raw is None else str(raw)
+
+
+def _normalize_redteam_direction(direction: Any) -> Optional[str]:
+    raw = str(direction if direction is not None else "TOP").strip().upper()
+    if raw in ("TOP", "TOP_RULE", "BEST"):
+        return "TOP"
+    if raw in ("BOTTOM", "BOTTOM_RULE", "WORST"):
+        return "BOTTOM"
+    return None
+
+
+def _normalize_bot_choice(bot_choice: Any) -> Optional[str]:
+    raw = str(bot_choice if bot_choice is not None else "PENDING").strip().upper()
+    return raw if raw in ("PENDING", "PATCH_PLAYBOOK", "HOLD_HYPOTHESIS") else None
+
+
+def log_redteam_challenge(
+    shadow_db: Path,
+    *,
+    rule_id: str,
+    challenge_text: str,
+    track: str = "A",
+    arm_id: str = "",
+    direction: str = "TOP",
+    falsification_condition: str = "",
+    bot_choice: str = "PENDING",
+    bot_rationale: str = "",
+    challenge_week: str = "",
+    trade_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """S1 weekend Devil's Advocate step 1+2: log a challenge on a top/bottom rule_id and the
+    challenged bot's autonomous choice (PATCH_PLAYBOOK vs HOLD_HYPOTHESIS + falsification cond)."""
+    rid = _text_or_empty(rule_id).strip()
+    text = _text_or_empty(challenge_text).strip()
+    if not rid or not text:
+        return {"ok": False, "error": "rule_id and challenge_text are required"}
+    direction_u = _normalize_redteam_direction(direction)
+    choice_u = _normalize_bot_choice(bot_choice)
+    if direction_u is None or choice_u is None:
+        return {"ok": False, "error": f"Invalid direction={direction!r} or bot_choice={bot_choice!r}"}
+    week = _text_or_empty(challenge_week).strip() or _week_key(trade_date)
+    ledger = ShadowLedger(shadow_db)
+    now_ts = _now_iso_bjt()
+    with closing(ledger._connect(immediate=True)) as conn, conn:
+        cur = conn.execute(
+            """
+            INSERT INTO redteam_challenges (
+                created_at, challenge_week, track, arm_id, rule_id, direction,
+                challenge_text, falsification_condition, bot_choice, bot_rationale, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+            """,
+            (now_ts, week, str(track).strip().upper(), _text_or_empty(arm_id).strip(),
+             rid, direction_u, text[:500], _text_or_empty(falsification_condition)[:500],
+             choice_u, _text_or_empty(bot_rationale)[:500]),
+        )
+        challenge_id = int(cur.lastrowid)
+    return {"ok": True, "challenge_id": challenge_id, "challenge_week": week, "rule_id": rid,
+            "direction": direction_u, "bot_choice": choice_u, "status": "OPEN"}
+
+
+def list_redteam_challenges(shadow_db: Path, *, status: str = "", limit: int = 20) -> Dict[str, Any]:
+    """List Devil's Advocate challenges newest first."""
+    ledger = ShadowLedger(shadow_db)
+    with closing(ledger._connect()) as conn:
+        if str(status or "").strip():
+            rows = conn.execute(
+                "SELECT * FROM redteam_challenges WHERE status = ? ORDER BY challenge_id DESC LIMIT ?",
+                (str(status).strip().upper(), max(1, int(limit))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM redteam_challenges ORDER BY challenge_id DESC LIMIT ?", (max(1, int(limit)),)
+            ).fetchall()
+    return {"ok": True, "challenges": [dict(r) for r in rows], "gating": False}
+
+
+def _rule_realized_pnl_since(
+    conn: sqlite3.Connection, ch: Mapping[str, Any], *, end_date: Optional[str] = None,
+) -> float:
+    sql = (
+        "SELECT COALESCE(SUM(rt.net_pnl), 0.0) AS pnl FROM shadow_realized_trades rt "
+        "JOIN shadow_orders o ON o.order_id = rt.sell_order_id "
+        "WHERE o.rule_id = ? AND rt.track = ? AND rt.trade_date >= ?"
+    )
+    params: List[Any] = [str(ch["rule_id"]), str(ch["track"]), str(ch["created_at"])[:10]]
+    if end_date:
+        sql += " AND rt.trade_date <= ?"
+        params.append(str(end_date)[:10])
+    if str(ch["arm_id"] or "").strip():
+        sql += " AND rt.arm_id = ?"
+        params.append(str(ch["arm_id"]))
+    try:
+        row = conn.execute(sql, params).fetchone()
+    except sqlite3.Error:
+        return 0.0
+    return float(row["pnl"] or 0.0) if row is not None else 0.0
+
+
+def _resolve_direction(direction: str, realized_pnl: float) -> str:
+    """TOP challenge is UPHELD when the top rule lost money; BOTTOM is UPHELD when it made money."""
+    if str(direction).upper() == "TOP":
+        return "UPHELD" if realized_pnl <= 0.0 else "FALSIFIED"
+    return "UPHELD" if realized_pnl > 0.0 else "FALSIFIED"
+
+
+def resolve_redteam_challenges(
+    shadow_db: Path, *, trade_date: Optional[str] = None, challenge_week: str = "",
+) -> Dict[str, Any]:
+    """Step 3: resolve prior-week challenges from realized rule_id PnL since the challenge date."""
+    week = str(challenge_week or "").strip() or _week_key(trade_date)
+    cutoff = normalize_date_str(trade_date)[:10] if trade_date else None
+    ledger = ShadowLedger(shadow_db)
+    resolved: List[Dict[str, Any]] = []
+    now_ts = _now_iso_bjt()
+    with closing(ledger._connect(immediate=True)) as conn, conn:
+        open_rows = conn.execute(
+            "SELECT * FROM redteam_challenges WHERE status = 'OPEN' AND challenge_week < ? ORDER BY challenge_id ASC",
+            (week,),
+        ).fetchall()
+        for ch in open_rows:
+            pnl = _rule_realized_pnl_since(conn, ch, end_date=cutoff)
+            resolution = _resolve_direction(str(ch["direction"]), pnl)
+            conn.execute(
+                "UPDATE redteam_challenges SET resolved_at = ?, resolution = ?, realized_pnl = ?, status = 'RESOLVED' "
+                "WHERE challenge_id = ?",
+                (now_ts, resolution, round(pnl, 2), int(ch["challenge_id"])),
+            )
+            resolved.append({"challenge_id": int(ch["challenge_id"]), "rule_id": str(ch["rule_id"]),
+                             "direction": str(ch["direction"]), "resolution": resolution,
+                             "realized_pnl": round(pnl, 2), "challenge_week": str(ch["challenge_week"])})
+        remaining = int(conn.execute("SELECT COUNT(*) FROM redteam_challenges WHERE status = 'OPEN'").fetchone()[0])
+    return {"ok": True, "challenge_week": week, "resolved": resolved,
+            "resolved_count": len(resolved), "remaining_open": remaining, "gating": False}
 
 
 def _duck_sql_path(p: Path) -> str:
@@ -736,7 +925,7 @@ def evaluate_candidate_from_lake(
         feature_mode=feature_mode, params=params, universe_df=daily_df, track_mode=track_mode,
         execution_lag=execution_lag, embargo_days=embargo_days, train_min=train_min,
         test_block=test_block, dsr_threshold=dsr_threshold, burn_lockbox=burn_lockbox,
-        lockbox_days=lockbox_days, register_trial=register_trial, seed=seed,
+        lockbox_days=lockbox_days, register_trial=register_trial, seed=seed, lake_dir=lake_path,
     )
 
 
@@ -817,10 +1006,67 @@ def _resolve_bound_arm(
     return None, None, ["SHADOW_CANDIDATE_UNBOUND"]  # CHANGED
 
 
-def _is_trial_row_passing(trial_row: sqlite3.Row) -> bool:
-    pbo_val = trial_row["pbo"]
-    pbo_ok = (pbo_val is None) or (float(pbo_val) <= DEFAULT_PBO_THRESHOLD)
-    return bool(int(trial_row["promoted"] or 0) == 1 and float(trial_row["j_pi"]) > 0.0 and float(trial_row["dsr"]) > DEFAULT_DSR_THRESHOLD and pbo_ok)
+def _parse_trial_verdict_json(trial_row: sqlite3.Row) -> Dict[str, Any]:
+    try:
+        raw = trial_row["verdict_json"]
+    except (IndexError, KeyError):
+        return {}
+    try:
+        parsed = json.loads(str(raw or "{}"))
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _has_complete_eprocess_identity(v_json: Mapping[str, Any]) -> bool:
+    rt = v_json.get("round_trips")
+    rt_ok = isinstance(rt, int) and not isinstance(rt, bool) and rt >= 1
+    src_sha = str(v_json.get("source_sha256") or "").strip().lower()
+    sha_ok = len(src_sha) == 64 and all(ch in "0123456789abcdef" for ch in src_sha)
+    fields_ok = all(str(v_json.get(k) or "").strip() for k in ("strategy_family", "track", "lockbox_start", "lockbox_end"))
+    return rt_ok and sha_ok and fields_ok
+
+
+def _is_eprocess_trial_passing(promoted_int: int, v_json: Mapping[str, Any]) -> bool:
+    no_violations = not v_json.get("leakage_violations") and not v_json.get("constraint_violations")
+    passed = promoted_int == 1 and v_json.get("status") == L3_STATUS_PASSED and v_json.get("burnable") is True
+    return bool(passed and no_violations and _has_complete_eprocess_identity(v_json) and validate_eprocess_evidence(v_json.get("e_process")))
+
+
+def _is_trial_row_passing(
+    trial_row: sqlite3.Row,
+    *,
+    dsr_threshold: float = LEGACY_DSR_THRESHOLD,
+    pbo_threshold: float = LEGACY_PBO_THRESHOLD,
+) -> bool:
+    """Validate legacy DSR/LCB trial rows under original strict >0.95 / <=0.20 rules and new-mode rows under v1."""
+    v_json = _parse_trial_verdict_json(trial_row)
+    promoted_int = int(trial_row["promoted"] or 0)
+    if v_json.get("gate_mode") == L3_GATE_MODE_EPROCESS:
+        return _is_eprocess_trial_passing(promoted_int, v_json)
+    return legacy_verdict_passes_thresholds(
+        promoted=(promoted_int == 1),
+        j_pi=float(trial_row["j_pi"] or 0.0),
+        dsr=float(trial_row["dsr"] or 0.0),
+        pbo=trial_row["pbo"],
+        require_pbo=False,
+        dsr_threshold=dsr_threshold,
+        pbo_threshold=pbo_threshold,
+    )
+
+
+def _receipt_matches_trial(receipt: Optional[Dict[str, Any]], v_json: Mapping[str, Any], src_sha: str, require_new: bool) -> bool:
+    if receipt is None:
+        return False
+    if not require_new:
+        return True
+    pairs = (
+        (receipt.get("source_sha256"), src_sha, lambda x: str(x).lower()),
+        (receipt.get("lockbox_start"), v_json.get("lockbox_start"), str),
+        (receipt.get("lockbox_end"), v_json.get("lockbox_end"), str),
+        (receipt.get("strategy_family"), v_json.get("strategy_family"), str),
+    )
+    return all(norm(a or "") == norm(b or "") for a, b, norm in pairs)
 
 
 def _resolve_cohort_receipt(
@@ -831,13 +1077,16 @@ def _resolve_cohort_receipt(
     policy_hash: Optional[str],
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     src_sha = str(trial_row["source_sha256"] or "")
+    v_json = _parse_trial_verdict_json(trial_row)
+    require_new = v_json.get("gate_mode") == L3_GATE_MODE_EPROCESS
     explicit = str(policy_hash).strip() if policy_hash is not None else ""
     if explicit:
-        return explicit, ledger.has_sealed_cohort_pass(candidate_id, req_track, explicit)
+        rec = ledger.has_sealed_cohort_pass(candidate_id, req_track, explicit, require_new_version=require_new)
+        return explicit, (rec if _receipt_matches_trial(rec, v_json, src_sha, require_new) else None)
     for ph in dict.fromkeys(h for h in (src_sha, candidate_id[:16], src_sha[:16], candidate_id) if h):
-        receipt = ledger.has_sealed_cohort_pass(candidate_id, req_track, ph)
-        if receipt is not None:
-            return ph, receipt
+        rec = ledger.has_sealed_cohort_pass(candidate_id, req_track, ph, require_new_version=require_new)
+        if _receipt_matches_trial(rec, v_json, src_sha, require_new):
+            return ph, rec
     return src_sha or candidate_id[:16], None
 
 
@@ -877,6 +1126,18 @@ def _unbound_promotion_response(candidate_id: str, req_track: str, s1: Mapping[s
     }
 
 
+def _paired_lock_summary(
+    shadow_res: Any, alpha_check: Mapping[str, Any], bind_reasons: Sequence[str],
+) -> Tuple[Optional[float], List[str], bool]:
+    """Wave 5 paired-incumbent lock: positive LCB required, reasons always explicit."""
+    paired_lcb = shadow_res.vs_incumbent_lcb
+    paired_ok = paired_lcb is not None and float(paired_lcb) > 0.0
+    reasons = [*shadow_res.reject_reasons]
+    if not paired_ok:
+        reasons.append(f"NONPOSITIVE_PAIRED_INCUMBENT_LCB:{paired_lcb}")
+    return paired_lcb, reasons, bool(shadow_res.gate_passed and not bind_reasons and paired_ok)
+
+
 def check_promotion_gate(
     ledger_db: Path,
     shadow_db: Path,
@@ -891,7 +1152,7 @@ def check_promotion_gate(
     ledger = TrialLedger(ledger_db)
     with closing(ledger._connect()) as conn:
         trial_row = conn.execute(
-            "SELECT source_sha256, promoted, j_pi, dsr, pbo FROM trials WHERE candidate_id = ? ORDER BY trial_seq DESC LIMIT 1",
+            "SELECT source_sha256, promoted, j_pi, dsr, pbo, verdict_json FROM trials WHERE candidate_id = ? ORDER BY trial_seq DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
     if trial_row is None:
@@ -901,10 +1162,12 @@ def check_promotion_gate(
     eff_track, eff_arm, bind_reasons = _resolve_bound_arm(ledger, shadow, candidate_id, challenger_id, req_track)
     if eff_arm is None or eff_track is None:
         return _unbound_promotion_response(candidate_id, req_track, s1, bind_reasons)
+    alpha_check = ledger.record_challenger_promotion_check(eff_track, candidate_id=candidate_id)
     shadow_res = shadow.evaluate_shadow_gate(
         eff_arm, track=eff_track, n_trials=max(1, ledger.n_trials), trial_sr_variance=ledger.get_trial_sr_variance(),
+        alpha=float(alpha_check["alpha_k"]),
     )
-    shadow_ok = bool(shadow_res.gate_passed and not bind_reasons)
+    paired_lcb, gate_reasons, shadow_ok = _paired_lock_summary(shadow_res, alpha_check, bind_reasons)
     return {
         "ok": True, "candidate_id": candidate_id, "bound_arm_id": eff_arm, "bound_track": eff_track,
         "policy_hash": s1["eff_policy_hash"],
@@ -913,7 +1176,9 @@ def check_promotion_gate(
         "shadow_gate_passed": shadow_ok, "sessions_completed": shadow_res.sessions_completed,
         "min_sessions": shadow_res.min_sessions, "round_trips_completed": shadow_res.round_trips_completed,
         "min_round_trips": shadow_res.min_round_trips, "incumbent_state": s1["inc_state"],
-        "reasons": [*s1["reasons"], *bind_reasons, *shadow_res.reject_reasons],
+        "paired_incumbent_lcb": paired_lcb, "challenger_look_index": alpha_check["look_index"],
+        "alpha_k": alpha_check["alpha_k"],
+        "reasons": [*s1["reasons"], *bind_reasons, *gate_reasons],
     }
 
 
@@ -921,6 +1186,55 @@ def _register_mcp_eval_tools(mcp: Any, ledger_db: Path, shadow_db: Optional[Path
     @mcp.tool()
     def mcp_audit_candidate_formula(source_code: str) -> Dict[str, Any]:
         return audit_candidate_formula(source_code)
+
+    @mcp.tool()
+    def mcp_register_candidate_strategy(
+        strategy_id: str,
+        source_code: str,
+        name: str = "",
+        description: str = "",
+        tracks: str = "A,B",
+    ) -> Dict[str, Any]:
+        """AST-audit a candidate policy and register it into StrategyRegistry(shadow_db)."""
+        if shadow_db is None:
+            return {"ok": False, "error": "shadow_db not configured"}
+        audit = audit_candidate_formula(source_code)
+        if not audit.get("valid"):
+            return {"ok": False, "registered": False, "audit": audit, "error": "FORMULA_AUDIT_FAILED"}
+        track_list = tuple(t.strip().upper() for t in str(tracks or "A,B").replace("+", ",").split(",") if t.strip())
+        if not track_list:
+            track_list = ("A",)
+        try:
+            from tapelock.strategies.protocol import StrategySpec
+            from tapelock.strategies.registry import StrategyRegistry
+            registry = StrategyRegistry(Path(shadow_db))
+            signal_fn, _compiled = compile_sanitized_policy(source_code)
+            spec = StrategySpec(
+                strategy_id=str(strategy_id).strip(),
+                name=str(name or strategy_id).strip(),
+                description=str(description or ""),
+                source_code=source_code,
+                signal_fn=signal_fn,
+                params={},
+                tracks=track_list,
+            )
+            reg = registry.register_candidate(spec, source="s1_agent")
+            return {"ok": True, "registered": True, "audit": audit, "strategy": reg}
+        except Exception as exc:
+            return {"ok": False, "registered": False, "audit": audit, "error": f"REGISTER_FAILED:{exc}"}
+
+    @mcp.tool()
+    def mcp_list_registered_strategies(status: str = "") -> Dict[str, Any]:
+        """List strategies registered in StrategyRegistry(shadow_db)."""
+        if shadow_db is None:
+            return {"ok": False, "error": "shadow_db not configured"}
+        try:
+            from tapelock.strategies.registry import StrategyRegistry
+            registry = StrategyRegistry(Path(shadow_db))
+            strategies = registry.list_strategies(status=status or None)
+            return {"ok": True, "count": len(strategies), "strategies": strategies}
+        except Exception as exc:
+            return {"ok": False, "error": f"LIST_FAILED:{exc}"}
 
     @mcp.tool()
     def mcp_evaluate_candidate_strategy(
@@ -931,12 +1245,12 @@ def _register_mcp_eval_tools(mcp: Any, ledger_db: Path, shadow_db: Optional[Path
         feature_mode: str = "combined",
         track_mode: str = "A",
         burn_lockbox: bool = False,
-        register_trial: bool = True,
     ) -> Dict[str, Any]:
+        # S1 can never hide a trial: every evaluation is recorded in the append-only ledger.
         return evaluate_candidate_from_lake(
             ledger_db, target_lake, source_code=source_code, strategy_family=strategy_family,
             start_date=start_date or None, end_date=end_date or None, feature_mode=feature_mode,
-            track_mode=track_mode, burn_lockbox=burn_lockbox, register_trial=register_trial,
+            track_mode=track_mode, burn_lockbox=burn_lockbox, register_trial=True,
         )
 
     @mcp.tool()
@@ -977,6 +1291,29 @@ def _register_mcp_postmortem_tools(mcp: Any, shadow_db: Optional[Path], target_i
         if shadow_db is None:
             return {"ok": False, "error": "shadow_db not configured"}
         return get_postmortem_package(shadow_db, trade_date=trade_date or None, limit=limit)
+
+    @mcp.tool()
+    def mcp_log_redteam_challenge(
+        rule_id: str, challenge_text: str, track: str = "A", arm_id: str = "",
+        direction: str = "TOP", falsification_condition: str = "", bot_choice: str = "PENDING",
+        bot_rationale: str = "", challenge_week: str = "", trade_date: str = "",
+    ) -> Dict[str, Any]:
+        """Log a weekly Devil's Advocate challenge on a top/bottom rule_id and the bot's choice."""
+        if shadow_db is None:
+            return {"ok": False, "error": "shadow_db not configured"}
+        return log_redteam_challenge(
+            shadow_db, rule_id=rule_id, challenge_text=challenge_text, track=track, arm_id=arm_id,
+            direction=direction, falsification_condition=falsification_condition,
+            bot_choice=bot_choice, bot_rationale=bot_rationale,
+            challenge_week=challenge_week, trade_date=trade_date or None,
+        )
+
+    @mcp.tool()
+    def mcp_resolve_redteam_challenges(trade_date: str = "", challenge_week: str = "") -> Dict[str, Any]:
+        """Resolve prior-week challenges from realized rule_id PnL since each challenge date."""
+        if shadow_db is None:
+            return {"ok": False, "error": "shadow_db not configured"}
+        return resolve_redteam_challenges(shadow_db, trade_date=trade_date or None, challenge_week=challenge_week)
 
 
 def create_refiner_mcp_server(
